@@ -1,0 +1,2123 @@
+//go fishing my darling
+// Img-Viewer — a small, portable Win32 image viewer.
+//
+// Rendering: bundled ImageMagick (librsvg delegate — renders text/CSS) is the
+// primary rasteriser; nanosvg (compiled in) is a zero-dependency fallback so the
+// viewer still opens files when no `magick` bundle is present.
+// Features: zoom (wheel + buttons), pan (drag), fit / 1:1, background toggle,
+// manual reload, fast automatic reload on disk change, and convert-and-save to
+// other image formats via ImageMagick.
+//
+// Style follows MyStyle: owner-draw toolbar buttons (Blue/Red/Green), DPI-aware
+// S() sizing, i18n via Ls(), GDI+ drawing.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <winspool.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+
+#include "ImgViewer.h"
+
+using namespace Gdiplus;
+
+// ---------------------------------------------------------------------------
+// Control IDs / messages / timers
+// ---------------------------------------------------------------------------
+#define IDC_OPEN     1001
+#define IDC_RELOAD   1002
+#define IDC_ZOOMOUT  1003
+#define IDC_ZOOMIN   1004
+#define IDC_FIT      1005
+#define IDC_ACTUAL   1006
+#define IDC_BG       1007
+#define IDC_SAVEAS   1008
+#define IDC_AUTO     1009
+#define IDC_EXIT     1010
+#define IDC_CONVERT  1011
+#define IDC_PREVIOUS 1012
+#define IDC_NEXT     1013
+#define IDC_PRINT    1014
+#define IDC_FIRST    IDC_OPEN
+#define IDC_LAST     IDC_PRINT
+
+#define IDM_FMT_BASE 40000   // popup menu ids for convert formats
+
+#define WM_APP_RENDERED (WM_APP + 1)
+
+#define TID_POLL     1
+#define TID_RENDER   2
+#define TID_SPIN     3
+
+static const double MIN_SCALE = 0.02;
+static const double MAX_SCALE = 64.0;
+static const int    MAX_PIX   = 6000;   // cap on a rendered raster edge
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+static HINSTANCE g_hInst   = nullptr;
+static HWND      g_hMain   = nullptr;
+static HWND      g_hTip    = nullptr;
+static UINT      g_dpi     = 96;
+static ULONG_PTR g_gdiplusToken = 0;
+static HFONT     g_fontBtn = nullptr;
+static HFONT     g_fontUI  = nullptr;
+static HFONT     g_fontArrow = nullptr;
+static HFONT     g_fontPrintLabel = nullptr;
+
+static std::map<std::wstring, std::wstring> g_loc;   // reserved for future locales
+
+// ImageMagick location
+static std::wstring g_magick;      // full path for "magick.exe"
+static bool         g_magickOk = false;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+static int S(int v) { return (int)MulDiv(v, (int)g_dpi, 96); }
+
+static std::wstring Ls(const wchar_t* key, const wchar_t* fallback)
+{
+    auto it = g_loc.find(key);
+    return (it != g_loc.end()) ? it->second : std::wstring(fallback);
+}
+
+static double clampd(double v, double lo, double hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static std::wstring quote(const std::wstring& s) { return L"\"" + s + L"\""; }
+
+static std::wstring exeDir()
+{
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    PathRemoveFileSpecW(buf);
+    return buf;
+}
+
+static std::wstring tempDir()
+{
+    wchar_t buf[MAX_PATH];
+    GetTempPathW(MAX_PATH, buf);
+    return buf;
+}
+
+static bool fileExists(const std::wstring& p)
+{
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::wstring lowerExt(const std::wstring& path)
+{
+    std::wstring e;
+    size_t dot = path.find_last_of(L'.');
+    if (dot != std::wstring::npos) e = path.substr(dot + 1);
+    for (auto& c : e) c = (wchar_t)towlower(c);
+    return e;
+}
+
+// ---------------------------------------------------------------------------
+// ImageMagick discovery + portable environment
+// ---------------------------------------------------------------------------
+static void prependPath(const std::wstring& dir)
+{
+    DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    std::wstring old(n ? n - 1 : 0, 0);
+    if (n) GetEnvironmentVariableW(L"PATH", &old[0], n);
+    SetEnvironmentVariableW(L"PATH", (dir + L";" + old).c_str());
+}
+
+static void setupBundleEnv(const std::wstring& dir)
+{
+    SetEnvironmentVariableW(L"MAGICK_HOME", dir.c_str());
+    SetEnvironmentVariableW(L"MAGICK_CONFIGURE_PATH", dir.c_str());
+    SetEnvironmentVariableW(L"MAGICK_CODER_MODULE_PATH", (dir + L"\\modules\\coders").c_str());
+    SetEnvironmentVariableW(L"MAGICK_FILTER_MODULE_PATH", (dir + L"\\modules\\filters").c_str());
+    prependPath(dir);
+}
+
+static void resolveMagick()
+{
+    std::wstring dir = exeDir();
+    std::wstring bundled = dir + L"\\magick\\magick.exe";
+    if (fileExists(bundled)) {
+        g_magick = bundled;
+        setupBundleEnv(dir + L"\\magick");
+        g_magickOk = true;
+        return;
+    }
+    std::wstring loose = dir + L"\\magick.exe";
+    if (fileExists(loose)) {
+        g_magick = loose;
+        setupBundleEnv(dir);
+        g_magickOk = true;
+        return;
+    }
+    wchar_t found[MAX_PATH];
+    if (SearchPathW(nullptr, L"magick.exe", nullptr, MAX_PATH, found, nullptr)) {
+        g_magick = found;    // system install brings its own environment
+        g_magickOk = true;
+        return;
+    }
+    g_magickOk = false;
+}
+
+// Runs a command line hidden and waits. Returns true on exit code 0.
+static bool runHidden(const std::wstring& cmd, DWORD timeoutMs = 30000)
+{
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cl(cmd.begin(), cmd.end());
+    cl.push_back(0);
+    if (!CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return ec == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Writable output formats offered by the Convert menu.
+// A fixed list: ImageMagick only prints `-list format` to a real console, so
+// runtime discovery is unreliable. These all work with the bundled coders.
+// (GIMP's own .xcf is read-only in ImageMagick, so PSD is offered instead —
+//  GIMP opens PSD natively.)
+// ---------------------------------------------------------------------------
+static std::vector<std::wstring> g_formats;
+static bool                      g_formatsLoaded = false;
+
+static bool isOpaqueFormat(const std::wstring& f)
+{
+    static const std::set<std::wstring> opaque = {
+        L"JPEG", L"JPG", L"JPE", L"JFIF", L"BMP", L"BMP2", L"BMP3", L"DIB",
+        L"PCX", L"PPM", L"PGM", L"PNM", L"PBM", L"JP2", L"J2K", L"PS", L"PS2",
+        L"PS3", L"EPS", L"PDF", L"PCD", L"FAX", L"G3", L"G4", L"SGI", L"SUN",
+        L"RAS", L"VDA", L"ICB", L"VST", L"XBM", L"WBMP", L"PAL"
+    };
+    return opaque.count(f) > 0;
+}
+
+static void loadFormats()
+{
+    if (g_formatsLoaded) return;
+    g_formatsLoaded = true;
+    g_formats = {
+        L"PNG", L"JPG", L"JPEG", L"WEBP", L"GIF", L"BMP", L"TIFF", L"TIF",
+        L"PSD", L"TGA", L"PCX", L"MIFF", L"PPM", L"PGM", L"PBM", L"PNM", L"DIB"
+    };
+}
+
+
+static bool readFileBytes(const std::wstring& path, std::string& out)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    out.resize((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    BOOL ok = TRUE;
+    if (sz.QuadPart > 0)
+        ok = ReadFile(h, &out[0], (DWORD)sz.QuadPart, &rd, nullptr);
+    CloseHandle(h);
+    return ok == TRUE;
+}
+
+// Reads the SVG's natural pixel size. Falls back to the SVG default (300x150).
+static bool probeSize(const std::wstring& path, int& w, int& h)
+{
+    w = 0; h = 0;
+    Bitmap* image = Bitmap::FromFile(path.c_str());
+    if (image && image->GetLastStatus() == Ok) {
+        w = (int)image->GetWidth();
+        h = (int)image->GetHeight();
+        delete image;
+        if (w > 0 && h > 0) return true;
+    }
+    if (image) delete image;
+    std::string bytes;
+    if (readFileBytes(path, bytes)) {
+        std::string copy = bytes;           // nsvgParse mutates the buffer
+        copy.push_back('\0');
+        NSVGimage* img = nsvgParse(&copy[0], "px", 96.0f);
+        if (img) {
+            w = (int)(img->width + 0.5f);
+            h = (int)(img->height + 0.5f);
+            nsvgDelete(img);
+        }
+    }
+    if (w <= 0 || h <= 0) { w = 300; h = 150; }
+    return true;
+}
+
+static Bitmap* rgbaToBitmap(const unsigned char* rgba, int w, int h)
+{
+    Bitmap* bm = new Bitmap(w, h, PixelFormat32bppARGB);
+    Rect rc(0, 0, w, h);
+    BitmapData bd;
+    if (bm->LockBits(&rc, ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Ok) {
+        delete bm; return nullptr;
+    }
+    for (int y = 0; y < h; ++y) {
+        uint8_t* dst = (uint8_t*)bd.Scan0 + (size_t)y * bd.Stride;
+        const unsigned char* src = rgba + (size_t)y * w * 4;
+        for (int x = 0; x < w; ++x) {
+            dst[0] = src[2];  // B
+            dst[1] = src[1];  // G
+            dst[2] = src[0];  // R
+            dst[3] = src[3];  // A
+            dst += 4; src += 4;
+        }
+    }
+    bm->UnlockBits(&bd);
+    return bm;
+}
+
+static Bitmap* renderViaNanosvg(const std::wstring& path, int pxW, int pxH, double scale)
+{
+    std::string bytes;
+    if (!readFileBytes(path, bytes)) return nullptr;
+    bytes.push_back('\0');
+    NSVGimage* img = nsvgParse(&bytes[0], "px", 96.0f);
+    if (!img) return nullptr;
+    NSVGrasterizer* rast = nsvgCreateRasterizer();
+    if (!rast) { nsvgDelete(img); return nullptr; }
+
+    std::vector<unsigned char> buf((size_t)pxW * pxH * 4, 0);
+    nsvgRasterize(rast, img, 0, 0, (float)scale, buf.data(), pxW, pxH, pxW * 4);
+    Bitmap* bm = rgbaToBitmap(buf.data(), pxW, pxH);
+
+    nsvgDeleteRasterizer(rast);
+    nsvgDelete(img);
+    return bm;
+}
+
+static std::atomic<long> g_tmpCounter{0};
+
+static Bitmap* renderViaMagick(const std::wstring& path, int pxW, int pxH, double scale)
+{
+    long id = g_tmpCounter.fetch_add(1);
+    std::wstring out = tempDir() + L"imgviewer_r" +
+                       std::to_wstring(GetCurrentProcessId()) + L"_" +
+                       std::to_wstring(id) + L".png";
+
+    int density = (int)(96.0 * scale + 0.5);
+    if (density < 1) density = 1;
+    if (density > 3000) density = 3000;
+
+    std::wstring cmd = quote(g_magick) +
+        L" -density " + std::to_wstring(density) +
+        L" -background none " + quote(path) +
+        L" -resize " + std::to_wstring(pxW) + L"x" + std::to_wstring(pxH) +
+        L" " + quote(out);
+
+    if (!runHidden(cmd)) { DeleteFileW(out.c_str()); return nullptr; }
+
+    Bitmap* loaded = Bitmap::FromFile(out.c_str());
+    Bitmap* result = nullptr;
+    if (loaded && loaded->GetLastStatus() == Ok) {
+        result = loaded->Clone(0, 0, loaded->GetWidth(), loaded->GetHeight(),
+                               PixelFormat32bppARGB);
+    }
+    delete loaded;
+    DeleteFileW(out.c_str());
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Render worker thread (keeps the UI responsive during zoom/reload)
+// ---------------------------------------------------------------------------
+struct RenderReq {
+    std::wstring path;
+    int    pxW = 0, pxH = 0;
+    double scale = 1.0;
+    long   gen = 0;
+    bool   useMagick = false;
+};
+
+struct RenderResult {
+    Bitmap* bmp = nullptr;
+    double  scale = 1.0;
+    long    gen = 0;
+};
+
+static std::thread            g_worker;
+static std::mutex             g_mx;
+static std::condition_variable g_cv;
+static RenderReq              g_req;
+static bool                   g_hasReq = false;
+static bool                   g_quit   = false;
+
+static void workerMain()
+{
+    for (;;) {
+        RenderReq req;
+        {
+            std::unique_lock<std::mutex> lk(g_mx);
+            g_cv.wait(lk, [] { return g_hasReq || g_quit; });
+            if (g_quit) return;
+            req = g_req;
+            g_hasReq = false;
+        }
+        Bitmap* bm = nullptr;
+        if (req.useMagick) bm = renderViaMagick(req.path, req.pxW, req.pxH, req.scale);
+        if (!bm)           bm = renderViaNanosvg(req.path, req.pxW, req.pxH, req.scale);
+
+        RenderResult* res = new RenderResult{ bm, req.scale, req.gen };
+        if (!PostMessageW(g_hMain, WM_APP_RENDERED, 0, (LPARAM)res)) {
+            delete res->bmp;
+            delete res;
+        }
+    }
+}
+
+static void postRequest(const RenderReq& r)
+{
+    { std::lock_guard<std::mutex> lk(g_mx); g_req = r; g_hasReq = true; }
+    g_cv.notify_one();
+}
+
+// ---------------------------------------------------------------------------
+// Owner-draw toolbar buttons (MyStyle)
+// ---------------------------------------------------------------------------
+enum class BtnColor { Blue, Red, Green };
+struct BtnTriplet { COLORREF base, hover, pressed; };
+
+static BtnTriplet colorsFor(BtnColor c)
+{
+    switch (c) {
+        case BtnColor::Red:   return { RGB(205,92,92),  RGB(220,120,120), RGB(180,70,70) };
+        case BtnColor::Green: return { RGB(70,140,70),  RGB(90,160,90),   RGB(50,120,50) };
+        default:              return { RGB(225,225,225), RGB(229,241,251), RGB(204,228,247) };
+    }
+}
+
+struct BtnDef {
+    int         id;
+    std::wstring text;
+    BtnColor    color;
+    int         icon;    // shell32 index, -1 = none
+    std::wstring tip;
+    HWND        hwnd = nullptr;
+};
+
+static std::vector<BtnDef> g_btns;
+
+static LRESULT CALLBACK ButtonProc(HWND h, UINT m, WPARAM w, LPARAM l,
+                                   UINT_PTR id, DWORD_PTR)
+{
+    switch (m) {
+    case WM_MOUSEMOVE:
+        if (!GetPropW(h, L"Hot")) {
+            SetPropW(h, L"Hot", (HANDLE)1);
+            TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&t);
+            InvalidateRect(h, nullptr, TRUE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW(h, L"Hot");
+        InvalidateRect(h, nullptr, TRUE);
+        break;
+    case WM_LBUTTONUP:
+        InvalidateRect(h, nullptr, TRUE);
+        break;
+    case WM_NCDESTROY: {
+        HICON hi = (HICON)GetPropW(h, L"Icon");
+        if (hi) DestroyIcon(hi);
+        RemovePropW(h, L"Icon");
+        RemovePropW(h, L"Hot");
+        RemoveWindowSubclass(h, ButtonProc, id);
+        break;
+    }
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
+static HWND createButton(HWND parent, const BtnDef& def)
+{
+    HWND b = CreateWindowExW(0, L"BUTTON", def.text.c_str(),
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        0, 0, 10, 10, parent, (HMENU)(INT_PTR)def.id, g_hInst, nullptr);
+    SetWindowLongPtrW(b, GWLP_USERDATA, (LONG_PTR)def.color);
+    if (def.icon >= 0) {
+        HICON hi = nullptr;
+        if (PrivateExtractIconsW(L"shell32.dll", def.icon, S(16), S(16), &hi, nullptr, 1, 0) > 0 && hi)
+            SetPropW(b, L"Icon", hi);
+    }
+    SetWindowSubclass(b, ButtonProc, 0, 0);
+    return b;
+}
+
+static int measureButton(const std::wstring& text, bool hasIcon)
+{
+    HDC dc = GetDC(g_hMain);
+    HGDIOBJ of = SelectObject(dc, g_fontBtn);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    SelectObject(dc, of);
+    ReleaseDC(g_hMain, dc);
+    int w = hasIcon ? (S(8) + S(16) + S(6) + sz.cx + S(10))
+                    : (S(10) + sz.cx + S(10));
+    return w < S(55) ? S(55) : w;
+}
+
+static void drawButton(LPDRAWITEMSTRUCT dis)
+{
+    BtnColor c = (BtnColor)GetWindowLongPtrW(dis->hwndItem, GWLP_USERDATA);
+    BtnTriplet col = colorsFor(c);
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hover   = GetPropW(dis->hwndItem, L"Hot") != nullptr;
+    COLORREF bg = pressed ? col.pressed : (hover ? col.hover : col.base);
+
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+
+    HBRUSH b = CreateSolidBrush(bg);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(173, 173, 173));
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+
+    int iconSize = S(16);
+    int contentLeft = rc.left + S(10);
+    HICON hi = (HICON)GetPropW(dis->hwndItem, L"Icon");
+    if (hi) {
+        int iy = rc.top + ((rc.bottom - rc.top) - iconSize) / 2;
+        DrawIconEx(dc, rc.left + S(8), iy, hi, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        contentLeft = rc.left + S(8) + iconSize + S(6);
+    }
+
+    wchar_t txt[128];
+    GetWindowTextW(dis->hwndItem, txt, 128);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, (c == BtnColor::Blue) ? RGB(20, 20, 20) : RGB(255, 255, 255));
+    HGDIOBJ of = SelectObject(dc, g_fontBtn);
+    RECT tr{ contentLeft, rc.top, rc.right - S(6), rc.bottom };
+    DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, of);
+}
+
+static void addTooltip(HWND parent, HWND ctrl, const std::wstring& text)
+{
+    if (!g_hTip || text.empty()) return;
+    TTTOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = parent;
+    ti.uId = (UINT_PTR)ctrl;
+    ti.lpszText = (LPWSTR)text.c_str();
+    SendMessageW(g_hTip, TTM_ADDTOOL, 0, (LPARAM)&ti);
+}
+
+// ---------------------------------------------------------------------------
+// Viewer state
+// ---------------------------------------------------------------------------
+static std::wstring g_path;
+static bool     g_hasImage = false;
+static std::vector<std::wstring> g_dirFiles;
+static int      g_dirIndex = -1;
+static int      g_natW = 0, g_natH = 0;
+static double   g_scale = 1.0;
+static double   g_renderedScale = 1.0;
+static double   g_offX = 0, g_offY = 0;
+static Bitmap*  g_bmp = nullptr;
+static int      g_bg = 0;            // 0 none, 1 white, 2 chequer
+static bool     g_autoReload = true;
+static bool     g_rendering = false;
+static int      g_spinAngle = 0;
+static long     g_latestGen = 0;
+
+static bool     g_panning = false;
+static POINT    g_panStart{};
+static double   g_panOffX = 0, g_panOffY = 0;
+
+static FILETIME  g_lastWrite{};
+static ULONGLONG g_lastSize = 0;
+
+static RECT     g_view{};           // client rect below the toolbar
+static Bitmap*  g_checker = nullptr;
+static HWND     g_prevBtn = nullptr;
+static HWND     g_nextBtn = nullptr;
+static HWND     g_status = nullptr;
+static HFONT     g_fontStatus = nullptr;
+
+static void refreshViewportArrows()
+{
+    if (g_prevBtn) RedrawWindow(g_prevBtn, nullptr, nullptr,
+                                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    if (g_nextBtn) RedrawWindow(g_nextBtn, nullptr, nullptr,
+                                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+}
+
+static void invalidateView()
+{
+    InvalidateRect(g_hMain, &g_view, FALSE);
+    refreshViewportArrows();
+}
+
+static bool statFile(const std::wstring& path, FILETIME& wt, ULONGLONG& size)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    wt = fad.ftLastWriteTime;
+    size = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    return true;
+}
+
+static void startSpinner()
+{
+    if (!g_rendering) {
+        g_rendering = true;
+        SetTimer(g_hMain, TID_SPIN, 80, nullptr);
+    }
+}
+
+static void stopSpinner()
+{
+    if (g_rendering) {
+        g_rendering = false;
+        KillTimer(g_hMain, TID_SPIN);
+    }
+}
+
+static void doRender()
+{
+    if (!g_hasImage) return;
+    double renderScale = g_scale;
+    if (g_natW * renderScale > MAX_PIX) renderScale = (double)MAX_PIX / g_natW;
+    if (g_natH * renderScale > MAX_PIX) renderScale = (double)MAX_PIX / g_natH;
+
+    int pxW = (int)(g_natW * renderScale + 0.5);
+    int pxH = (int)(g_natH * renderScale + 0.5);
+    if (pxW < 1) pxW = 1;
+    if (pxH < 1) pxH = 1;
+
+    RenderReq req;
+    req.path = g_path;
+    req.pxW = pxW; req.pxH = pxH;
+    req.scale = renderScale;
+    req.gen = ++g_latestGen;
+    req.useMagick = g_magickOk;
+
+    startSpinner();
+    postRequest(req);
+}
+
+static void scheduleRender()
+{
+    KillTimer(g_hMain, TID_RENDER);
+    SetTimer(g_hMain, TID_RENDER, 120, nullptr);
+}
+
+static void fitView()
+{
+    if (!g_hasImage) return;
+    int vw = g_view.right - g_view.left;
+    int vh = g_view.bottom - g_view.top;
+    if (vw < 1 || vh < 1) return;
+    double s = std::min((double)vw / g_natW, (double)vh / g_natH);
+    if (s <= 0) s = 1.0;
+    g_scale = clampd(s, MIN_SCALE, MAX_SCALE);
+    double dw = g_natW * g_scale, dh = g_natH * g_scale;
+    g_offX = g_view.left + (vw - dw) / 2.0;
+    g_offY = g_view.top + (vh - dh) / 2.0;
+    scheduleRender();
+    invalidateView();
+}
+
+static void actualSize()
+{
+    if (!g_hasImage) return;
+    int vw = g_view.right - g_view.left;
+    int vh = g_view.bottom - g_view.top;
+    g_scale = 1.0;
+    g_offX = g_view.left + (vw - g_natW) / 2.0;
+    g_offY = g_view.top + (vh - g_natH) / 2.0;
+    scheduleRender();
+    invalidateView();
+}
+
+static void zoomCenter(double factor)
+{
+    if (!g_hasImage) return;
+    double ns = clampd(g_scale * factor, MIN_SCALE, MAX_SCALE);
+    g_scale = ns;
+    int vw = g_view.right - g_view.left;
+    int vh = g_view.bottom - g_view.top;
+    double dw = g_natW * g_scale;
+    double dh = g_natH * g_scale;
+    g_offX = g_view.left + (vw - dw) / 2.0;
+    g_offY = g_view.top + (vh - dh) / 2.0;
+    scheduleRender();
+    invalidateView();
+}
+
+
+static bool imageFileName(const std::wstring& path)
+{
+    std::wstring ext = lowerExt(path);
+    return ext == L"svg" || ext == L"svgz" ||
+           ext == L"png" || ext == L"jpg" || ext == L"jpeg" ||
+           ext == L"bmp" || ext == L"gif" || ext == L"tiff" ||
+           ext == L"tif" || ext == L"webp";
+}
+
+static bool fullPathMatch(const std::wstring& a, const std::wstring& b)
+{
+    wchar_t aa[MAX_PATH] = {};
+    wchar_t bb[MAX_PATH] = {};
+    DWORD la = GetFullPathNameW(a.c_str(), MAX_PATH, aa, NULL);
+    DWORD lb = GetFullPathNameW(b.c_str(), MAX_PATH, bb, NULL);
+    if (!la || la >= MAX_PATH || !lb || lb >= MAX_PATH) return false;
+    return _wcsicmp(aa, bb) == 0;
+}
+
+static void refreshDirectoryList(const std::wstring& activePath)
+{
+    g_dirFiles.clear();
+    g_dirIndex = -1;
+    if (activePath.empty()) return;
+
+    wchar_t full[MAX_PATH] = {};
+    if (!GetFullPathNameW(activePath.c_str(), MAX_PATH, full, NULL)) return;
+    std::wstring active(full);
+    size_t slash = active.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    std::wstring dir = active.substr(0, slash);
+    std::wstring pattern = dir;
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/')
+        pattern += L'\\';
+    pattern += L"*";
+
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (!imageFileName(name)) continue;
+        std::wstring path = dir;
+        if (!path.empty() && path.back() != L'\\' && path.back() != L'/')
+            path += L'\\';
+        path += name;
+        g_dirFiles.push_back(path);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    std::sort(g_dirFiles.begin(), g_dirFiles.end(),
+        [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+
+    for (int i = 0; i < (int)g_dirFiles.size(); ++i) {
+        if (fullPathMatch(g_dirFiles[i], active)) {
+            g_dirIndex = i;
+            break;
+        }
+    }
+}
+static void loadFile(const std::wstring& path, bool keepView);
+
+static void previousImage()
+{
+    if (g_dirFiles.empty()) return;
+    if (g_dirIndex < 0) g_dirIndex = 0;
+    g_dirIndex = (g_dirIndex - 1 + (int)g_dirFiles.size())
+                 % (int)g_dirFiles.size();
+    loadFile(g_dirFiles[g_dirIndex], false);
+}
+
+static void nextImage()
+{
+    if (g_dirFiles.empty()) return;
+    if (g_dirIndex < 0) g_dirIndex = 0;
+    g_dirIndex = (g_dirIndex + 1) % (int)g_dirFiles.size();
+    loadFile(g_dirFiles[g_dirIndex], false);
+}
+
+static void updateImageStatus()
+{
+    if (!g_status) return;
+    if (g_dirFiles.empty() || g_dirIndex < 0) {
+        SetWindowTextW(g_status, L"");
+        return;
+    }
+    std::wstring text = std::to_wstring(g_dirIndex + 1) + L"/" +
+                        std::to_wstring(g_dirFiles.size());
+    
+    SetWindowTextW(g_status, text.c_str());
+}
+
+#define IDC_PREVIOUS 1012
+#define IDC_NEXT     1013
+
+static void layoutViewportArrows()
+{
+    (void)g_hMain;
+}
+
+static void createViewportArrows(HWND hwnd)
+{
+    (void)hwnd;
+    g_prevBtn = nullptr;
+    g_nextBtn = nullptr;
+}
+
+static void loadFile(const std::wstring& path, bool keepView)
+{
+    if (!fileExists(path)) return;
+    g_path = path;
+    refreshDirectoryList(path);
+    int w, h;
+    probeSize(path, w, h);
+    g_natW = w; g_natH = h;
+    g_hasImage = true;
+    statFile(path, g_lastWrite, g_lastSize);
+    updateImageStatus();
+
+    wchar_t title[MAX_PATH + 32];
+    wsprintfW(title, L"Img-Viewer — %s", PathFindFileNameW(path.c_str()));
+    SetWindowTextW(g_hMain, title);
+
+    if (keepView) doRender();
+    else          fitView();
+}
+
+// ---------------------------------------------------------------------------
+// Convert & save via ImageMagick
+// ---------------------------------------------------------------------------
+static void saveAs()
+{
+    if (!g_hasImage) return;
+    if (!g_magickOk) {
+        MessageBoxW(g_hMain,
+            Ls(L"err_no_magick",
+               L"Converting requires ImageMagick. Place a portable copy in a "
+               L"\"magick\" folder next to Img-Viewer.exe (run add_magick.ps1).").c_str(),
+            L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    wchar_t file[MAX_PATH] = L"";
+    std::wstring base = PathFindFileNameW(g_path.c_str());
+    size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos) base = base.substr(0, dot);
+    wcsncpy(file, (base + L".png").c_str(), MAX_PATH - 1);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hMain;
+    ofn.lpstrFilter =
+        L"PNG image\0*.png\0JPEG image\0*.jpg\0WebP image\0*.webp\0"
+        L"BMP image\0*.bmp\0GIF image\0*.gif\0TIFF image\0*.tiff\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrDefExt = L"png";
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::wstring out = file;
+    std::wstring ext = lowerExt(out);
+    bool opaque = (ext == L"jpg" || ext == L"jpeg" || ext == L"bmp");
+
+    double scale = g_scale;
+    if (g_natW * scale > MAX_PIX) scale = (double)MAX_PIX / g_natW;
+    if (g_natH * scale > MAX_PIX) scale = (double)MAX_PIX / g_natH;
+    int pxW = std::max(1, (int)(g_natW * scale + 0.5));
+    int pxH = std::max(1, (int)(g_natH * scale + 0.5));
+    int density = std::min(3000, std::max(1, (int)(96.0 * scale + 0.5)));
+
+    std::wstring bgOpt = opaque ? L" -background white -flatten" : L" -background none";
+    std::wstring cmd = quote(g_magick) +
+        L" -density " + std::to_wstring(density) + bgOpt + L" " + quote(g_path) +
+        L" -resize " + std::to_wstring(pxW) + L"x" + std::to_wstring(pxH) +
+        L" " + quote(out);
+
+    bool ok = runHidden(cmd);
+    if (ok)
+        MessageBoxW(g_hMain, (Ls(L"save_ok", L"Saved: ") + out).c_str(),
+                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+    else
+        MessageBoxW(g_hMain, Ls(L"save_fail", L"Conversion failed.").c_str(),
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+}
+
+struct PrintDialogState {
+    bool print = false;
+    bool landscape = false;
+    bool fit = true;
+    double marginCm = 1.0;
+    int copies = 1;
+    std::wstring printer;
+    std::wstring paper = L"A4";
+    double customWidthCm = 21.0;
+    double customHeightCm = 29.7;
+};
+
+static std::wstring getDefaultPrinterName()
+{
+    DWORD chars = 0;
+    GetDefaultPrinterW(nullptr, &chars);
+    if (chars > 0) {
+        std::wstring name(chars, L'\0');
+        if (GetDefaultPrinterW(name.data(), &chars))
+            return name.c_str();
+    }
+    return L"";
+}
+
+static std::vector<std::wstring> enumPrinterNames()
+{
+    std::vector<std::wstring> names;
+    DWORD bytes = 0, count = 0;
+    EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
+                  nullptr, 2, nullptr, 0, &bytes, &count);
+    if (bytes == 0) return names;
+    std::vector<BYTE> buffer(bytes);
+    if (!EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
+                       nullptr, 2, buffer.data(), bytes, &bytes, &count))
+        return names;
+    auto* info = (PRINTER_INFO_2W*)buffer.data();
+    for (DWORD i = 0; i < count; ++i)
+        if (info[i].pPrinterName)
+            names.push_back(info[i].pPrinterName);
+    return names;
+}
+
+static short paperSizeCode(const std::wstring& name)
+{
+    if (name == L"Letter") return DMPAPER_LETTER;
+    if (name == L"Legal") return DMPAPER_LEGAL;
+    if (name == L"A3") return DMPAPER_A3;
+    if (name == L"A5") return DMPAPER_A5;
+    if (name == L"B5") return DMPAPER_B5;
+    if (name == L"4 x 6 in") return DMPAPER_CSHEET;
+    if (name == L"10 x 15 cm") return DMPAPER_ENV_10;
+    return DMPAPER_A4;
+}
+
+static void paperDimensions(const PrintDialogState& st,
+                            double& widthCm, double& heightCm)
+{
+    if (st.paper == L"Letter") { widthCm = 21.59; heightCm = 27.94; }
+    else if (st.paper == L"Legal") { widthCm = 21.59; heightCm = 35.56; }
+    else if (st.paper == L"A3") { widthCm = 29.7; heightCm = 42.0; }
+    else if (st.paper == L"A5") { widthCm = 14.8; heightCm = 21.0; }
+    else if (st.paper == L"B5") { widthCm = 17.6; heightCm = 25.0; }
+    else if (st.paper == L"4 x 6 in") { widthCm = 10.16; heightCm = 15.24; }
+    else if (st.paper == L"10 x 15 cm") { widthCm = 10.0; heightCm = 15.0; }
+    else if (st.paper == L"Custom") {
+        widthCm = st.customWidthCm;
+        heightCm = st.customHeightCm;
+    } else { widthCm = 21.0; heightCm = 29.7; }
+}
+
+static double readDoubleEdit(HWND hwnd, int id)
+{
+    wchar_t buf[64]{};
+    GetDlgItemTextW(hwnd, id, buf, 64);
+    wchar_t* end = nullptr;
+    double value = wcstod(buf, &end);
+    return end && end != buf ? value : 0.0;
+}
+
+static int readIntEdit(HWND hwnd, int id)
+{
+    wchar_t buf[64]{};
+    GetDlgItemTextW(hwnd, id, buf, 64);
+    int value = _wtoi(buf);
+    return value > 0 ? value : 1;
+}
+
+static std::wstring printIniPath()
+{
+    wchar_t appData[MAX_PATH]{};
+    DWORD chars = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (chars == 0 || chars >= MAX_PATH) return L"";
+    std::wstring dir = std::wstring(appData) + L"\\Img-Viewer";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\Img-Viewer.ini";
+}
+
+static void loadPrintSettings(PrintDialogState& st)
+{
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    wchar_t buf[512]{};
+    if (GetPrivateProfileStringW(L"Print", L"Printer", L"",
+                                 buf, 512, ini.c_str()) > 0)
+        st.printer = buf;
+    st.landscape =
+        GetPrivateProfileIntW(L"Print", L"Landscape", 0, ini.c_str()) != 0;
+    st.fit =
+        GetPrivateProfileIntW(L"Print", L"FitToPage", 1, ini.c_str()) != 0;
+    st.marginCm = (double)GetPrivateProfileIntW(
+                      L"Print", L"MarginTenths", 10, ini.c_str()) / 10.0;
+    st.copies = GetPrivateProfileIntW(L"Print", L"Copies", 1, ini.c_str());
+    if (st.copies < 1) st.copies = 1;
+    if (GetPrivateProfileStringW(L"Print", L"Paper", L"A4",
+                                 buf, 512, ini.c_str()) > 0)
+        st.paper = buf;
+    st.customWidthCm = (double)GetPrivateProfileIntW(
+                           L"Print", L"CustomWidthTenths", 210, ini.c_str()) / 10.0;
+    st.customHeightCm = (double)GetPrivateProfileIntW(
+                            L"Print", L"CustomHeightTenths", 297, ini.c_str()) / 10.0;
+}
+
+static void savePrintSettings(const PrintDialogState& st)
+{
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    WritePrivateProfileStringW(L"Print", L"Printer", st.printer.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Print", L"Landscape",
+        st.landscape ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Print", L"FitToPage",
+        st.fit ? L"1" : L"0", ini.c_str());
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%d", (int)(clampd(st.marginCm, 0.0, 5.0) * 10.0 + 0.5));
+    WritePrivateProfileStringW(L"Print", L"MarginTenths", buf, ini.c_str());
+    swprintf_s(buf, L"%d", st.copies);
+    WritePrivateProfileStringW(L"Print", L"Copies", buf, ini.c_str());
+    WritePrivateProfileStringW(L"Print", L"Paper", st.paper.c_str(), ini.c_str());
+    swprintf_s(buf, L"%d", (int)(st.customWidthCm * 10.0 + 0.5));
+    WritePrivateProfileStringW(L"Print", L"CustomWidthTenths", buf, ini.c_str());
+    swprintf_s(buf, L"%d", (int)(st.customHeightCm * 10.0 + 0.5));
+    WritePrivateProfileStringW(L"Print", L"CustomHeightTenths", buf, ini.c_str());
+}
+
+static LRESULT CALLBACK PrintDialogWndProc(HWND hwnd, UINT msg,
+                                           WPARAM wp, LPARAM lp)
+{
+    PrintDialogState* st =
+        (PrintDialogState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = (CREATESTRUCTW*)lp;
+        st = (PrintDialogState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int leftW = S(380);
+
+        CreateWindowExW(0, L"STATIC", L"Printer:",
+            WS_CHILD | WS_VISIBLE,
+            S(16), S(16), leftW - S(32), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        HWND hPrinterLabel = GetWindow(hwnd, GW_CHILD);
+        if (hPrinterLabel)
+            SendMessageW(hPrinterLabel, WM_SETFONT,
+                         (WPARAM)g_fontPrintLabel, TRUE);
+        HWND printer = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            S(16), S(38), leftW - S(32), S(140),
+            hwnd, (HMENU)(UINT_PTR)2101, g_hInst, nullptr);
+        SendMessageW(printer, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+
+        for (const std::wstring& name : enumPrinterNames())
+            SendMessageW(printer, CB_ADDSTRING, 0, (LPARAM)name.c_str());
+        int printerIndex = -1;
+        if (!st->printer.empty())
+            printerIndex = (int)SendMessageW(printer, CB_FINDSTRINGEXACT,
+                                             -1, (LPARAM)st->printer.c_str());
+        if (printerIndex < 0)
+            printerIndex = (int)SendMessageW(printer, CB_FINDSTRINGEXACT,
+                                             -1, (LPARAM)getDefaultPrinterName().c_str());
+        if (printerIndex >= 0)
+            SendMessageW(printer, CB_SETCURSEL, printerIndex, 0);
+
+        HWND paperLabel = CreateWindowExW(0, L"STATIC", L"Paper size:",
+            WS_CHILD | WS_VISIBLE,
+            S(16), S(72), S(120), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        SendMessageW(paperLabel, WM_SETFONT,
+                     (WPARAM)g_fontPrintLabel, TRUE);
+        HWND paper = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            S(16), S(94), S(180), S(140),
+            hwnd, (HMENU)(UINT_PTR)2110, g_hInst, nullptr);
+        const wchar_t* paperNames[] = {
+            L"A4", L"Letter", L"Legal", L"A3", L"A5", L"B5",
+            L"10 x 15 cm", L"4 x 6 in", L"Custom"
+        };
+        for (const wchar_t* name : paperNames)
+            SendMessageW(paper, CB_ADDSTRING, 0, (LPARAM)name);
+        int paperIndex = (int)SendMessageW(paper, CB_FINDSTRINGEXACT,
+                                           -1, (LPARAM)st->paper.c_str());
+        if (paperIndex < 0) paperIndex = 0;
+        SendMessageW(paper, CB_SETCURSEL, paperIndex, 0);
+        SendMessageW(paper, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+
+        HWND customWidthLabel = CreateWindowExW(0, L"STATIC", L"W cm:",
+            WS_CHILD | WS_VISIBLE,
+            S(208), S(72), S(55), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        HWND customWidth = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"21.0",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            S(208), S(94), S(62), S(24),
+            hwnd, (HMENU)(UINT_PTR)2111, g_hInst, nullptr);
+        HWND customHeightLabel = CreateWindowExW(0, L"STATIC", L"H cm:",
+            WS_CHILD | WS_VISIBLE,
+            S(282), S(72), S(55), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        HWND customHeight = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"29.7",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            S(282), S(94), S(62), S(24),
+            hwnd, (HMENU)(UINT_PTR)2112, g_hInst, nullptr);
+        wchar_t customText[32]{};
+        swprintf_s(customText, L"%.1f", st->customWidthCm);
+        SetWindowTextW(customWidth, customText);
+        swprintf_s(customText, L"%.1f", st->customHeightCm);
+        SetWindowTextW(customHeight, customText);
+        bool custom = st->paper == L"Custom";
+        ShowWindow(customWidthLabel, custom ? SW_SHOW : SW_HIDE);
+        ShowWindow(customWidth, custom ? SW_SHOW : SW_HIDE);
+        ShowWindow(customHeightLabel, custom ? SW_SHOW : SW_HIDE);
+        ShowWindow(customHeight, custom ? SW_SHOW : SW_HIDE);
+        SendMessageW(customWidth, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(customHeight, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+
+        HWND orientationLabel = CreateWindowExW(0, L"BUTTON", L"Orientation",
+            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            S(16), S(128), leftW - S(32), S(58),
+            hwnd, nullptr, g_hInst, nullptr);
+        if (orientationLabel)
+            SendMessageW(orientationLabel, WM_SETFONT,
+                         (WPARAM)g_fontPrintLabel, TRUE);
+        HWND portrait = CreateWindowExW(0, L"BUTTON", L"Portrait",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
+            S(30), S(150), S(110), S(24),
+            hwnd, (HMENU)(UINT_PTR)2102, g_hInst, nullptr);
+        HWND landscape = CreateWindowExW(0, L"BUTTON", L"Landscape",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
+            S(155), S(150), S(130), S(24),
+            hwnd, (HMENU)(UINT_PTR)2103, g_hInst, nullptr);
+        SendMessageW(portrait, BM_SETCHECK, st->landscape ? BST_UNCHECKED : BST_CHECKED, 0);
+        SendMessageW(landscape, BM_SETCHECK, st->landscape ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND printSizeLabel = CreateWindowExW(0, L"BUTTON", L"Print size",
+            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            S(16), S(196), leftW - S(32), S(58),
+            hwnd, nullptr, g_hInst, nullptr);
+        if (printSizeLabel)
+            SendMessageW(printSizeLabel, WM_SETFONT,
+                         (WPARAM)g_fontPrintLabel, TRUE);
+        HWND original = CreateWindowExW(0, L"BUTTON", L"Original size",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
+            S(30), S(218), S(130), S(24),
+            hwnd, (HMENU)(UINT_PTR)2104, g_hInst, nullptr);
+        HWND fit = CreateWindowExW(0, L"BUTTON", L"Fit to page",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON,
+            S(155), S(218), S(130), S(24),
+            hwnd, (HMENU)(UINT_PTR)2105, g_hInst, nullptr);
+        SendMessageW(original, BM_SETCHECK, st->fit ? BST_UNCHECKED : BST_CHECKED, 0);
+        SendMessageW(fit, BM_SETCHECK, st->fit ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND marginLabel = CreateWindowExW(0, L"STATIC", L"Margin (cm):",
+            WS_CHILD | WS_VISIBLE,
+            S(16), S(266), S(120), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        if (marginLabel)
+            SendMessageW(marginLabel, WM_SETFONT,
+                         (WPARAM)g_fontPrintLabel, TRUE);
+        HWND margin = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1.0",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            S(138), S(262), S(70), S(24),
+            hwnd, (HMENU)(UINT_PTR)2106, g_hInst, nullptr);
+        wchar_t marginText[32]{};
+        swprintf_s(marginText, L"%.1f", st->marginCm);
+        SetWindowTextW(margin, marginText);
+
+        HWND copiesLabel = CreateWindowExW(0, L"STATIC", L"Copies:",
+            WS_CHILD | WS_VISIBLE,
+            S(16), S(302), S(120), S(20),
+            hwnd, nullptr, g_hInst, nullptr);
+        if (copiesLabel)
+            SendMessageW(copiesLabel, WM_SETFONT,
+                         (WPARAM)g_fontPrintLabel, TRUE);
+        HWND copies = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            S(138), S(298), S(70), S(24),
+            hwnd, (HMENU)(UINT_PTR)2107, g_hInst, nullptr);
+
+        CreateWindowExW(0, L"BUTTON", L"Printer setup",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            S(16), S(334), S(140), S(32),
+            hwnd, (HMENU)(UINT_PTR)2108, g_hInst, nullptr);
+
+        HWND print = CreateWindowExW(0, L"BUTTON", L"Print",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            leftW - S(170), S(390), S(70), S(34),
+            hwnd, (HMENU)(UINT_PTR)2109, g_hInst, nullptr);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            leftW - S(90), S(390), S(74), S(34),
+            hwnd, (HMENU)(UINT_PTR)IDCANCEL, g_hInst, nullptr);
+        SendMessageW(printer, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(portrait, WM_SETFONT, (WPARAM)g_fontPrintLabel, TRUE);
+        SendMessageW(landscape, WM_SETFONT, (WPARAM)g_fontPrintLabel, TRUE);
+        SendMessageW(original, WM_SETFONT, (WPARAM)g_fontPrintLabel, TRUE);
+        SendMessageW(fit, WM_SETFONT, (WPARAM)g_fontPrintLabel, TRUE);
+        SendMessageW(margin, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(copies, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(print, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(cancel, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int leftW = S(380);
+        HBRUSH leftBg = CreateSolidBrush(RGB(245, 245, 245));
+        RECT left{ 0, 0, leftW, rc.bottom };
+        FillRect(hdc, &left, leftBg);
+        DeleteObject(leftBg);
+
+        int previewW = rc.right - leftW;
+        HBRUSH bg = CreateSolidBrush(RGB(220, 220, 220));
+        RECT previewBg{ leftW, 0, rc.right, rc.bottom };
+        FillRect(hdc, &previewBg, bg);
+        DeleteObject(bg);
+
+        double paperW = 21.0, paperH = 29.7;
+        paperDimensions(*st, paperW, paperH);
+        if (st->landscape) std::swap(paperW, paperH);
+        int pw = S(330);
+        int ph = (int)(pw * paperH / paperW + 0.5);
+        if (ph > S(350)) {
+            ph = S(350);
+            pw = (int)(ph * paperW / paperH + 0.5);
+        }
+        int px = leftW + (previewW - pw) / 2;
+        int py = S(30);
+        RECT page{ px, py, px + pw, py + ph };
+        HBRUSH paper = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(hdc, &page, paper);
+        DeleteObject(paper);
+        FrameRect(hdc, &page, (HBRUSH)GetStockObject(GRAY_BRUSH));
+
+        if (st && g_bmp && g_natW > 0 && g_natH > 0) {
+            double margin = clampd(st->marginCm, 0.0, 5.0);
+            int marginPx = (int)(margin / 2.54 * pw / 8.5 + 0.5);
+            int availW = pw - marginPx * 2;
+            int availH = ph - marginPx * 2;
+            int dxW = availW, dxH = availH;
+            if (st->fit) {
+                double fit = std::min((double)availW / g_natW,
+                                      (double)availH / g_natH);
+                dxW = std::max(1, (int)(g_natW * fit + 0.5));
+                dxH = std::max(1, (int)(g_natH * fit + 0.5));
+            } else {
+                dxW = g_natW;
+                dxH = g_natH;
+                if (dxW > availW || dxH > availH) {
+                    double fit = std::min((double)availW / dxW,
+                                          (double)availH / dxH);
+                    dxW = std::max(1, (int)(dxW * fit + 0.5));
+                    dxH = std::max(1, (int)(dxH * fit + 0.5));
+                }
+            }
+            Graphics g(hdc);
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            g.DrawImage(g_bmp, px + (pw - dxW) / 2,
+                        py + (ph - dxH) / 2, dxW, dxH);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 2110 && HIWORD(wp) == CBN_SELCHANGE) {
+            HWND combo = GetDlgItem(hwnd, 2110);
+            int index = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            wchar_t name[128]{};
+            if (SendMessageW(combo, CB_GETLBTEXT, index, (LPARAM)name) != CB_ERR)
+                st->paper = name;
+            bool custom = st->paper == L"Custom";
+            ShowWindow(GetDlgItem(hwnd, 2111), custom ? SW_SHOW : SW_HIDE);
+            ShowWindow(GetDlgItem(hwnd, 2112), custom ? SW_SHOW : SW_HIDE);
+            HWND label1 = FindWindowExW(hwnd, nullptr, L"STATIC", L"W cm:");
+            HWND label2 = FindWindowExW(hwnd, nullptr, L"STATIC", L"H cm:");
+            if (label1) ShowWindow(label1, custom ? SW_SHOW : SW_HIDE);
+            if (label2) ShowWindow(label2, custom ? SW_SHOW : SW_HIDE);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        if (LOWORD(wp) == 2111)
+            st->customWidthCm = clampd(readDoubleEdit(hwnd, 2111), 1.0, 100.0);
+        if (LOWORD(wp) == 2112)
+            st->customHeightCm = clampd(readDoubleEdit(hwnd, 2112), 1.0, 100.0);
+        if (LOWORD(wp) == 2111 || LOWORD(wp) == 2112)
+            InvalidateRect(hwnd, nullptr, TRUE);
+        if (LOWORD(wp) == 2102 || LOWORD(wp) == 2103 ||
+            LOWORD(wp) == 2104 || LOWORD(wp) == 2105 ||
+            LOWORD(wp) == 2106 || LOWORD(wp) == 2107) {
+            if (LOWORD(wp) == 2102) st->landscape = false;
+            if (LOWORD(wp) == 2103) st->landscape = true;
+            if (LOWORD(wp) == 2104) st->fit = false;
+            if (LOWORD(wp) == 2105) st->fit = true;
+            if (LOWORD(wp) == 2106) st->marginCm = clampd(readDoubleEdit(hwnd, 2106), 0.0, 5.0);
+            if (LOWORD(wp) == 2107) st->copies = readIntEdit(hwnd, 2107);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        if (LOWORD(wp) == 2101 && HIWORD(wp) == CBN_SELCHANGE) {
+            HWND combo = GetDlgItem(hwnd, 2101);
+            int index = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            wchar_t name[512]{};
+            if (SendMessageW(combo, CB_GETLBTEXT, index, (LPARAM)name) != CB_ERR)
+                st->printer = name;
+        }
+        if (LOWORD(wp) == 2108) {
+            PRINTDLGW pd{};
+            pd.lStructSize = sizeof(pd);
+            pd.hwndOwner = hwnd;
+            pd.Flags = PD_PRINTSETUP;
+            PrintDlgW(&pd);
+            if (pd.hDevNames) GlobalFree(pd.hDevNames);
+            if (pd.hDevMode) GlobalFree(pd.hDevMode);
+            if (pd.hDC) DeleteDC(pd.hDC);
+        }
+        if (LOWORD(wp) == 2109) {
+            HWND combo = GetDlgItem(hwnd, 2101);
+            int index = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            wchar_t name[512]{};
+            if (SendMessageW(combo, CB_GETLBTEXT, index, (LPARAM)name) != CB_ERR)
+                st->printer = name;
+            HWND paperCombo = GetDlgItem(hwnd, 2110);
+            index = (int)SendMessageW(paperCombo, CB_GETCURSEL, 0, 0);
+            wchar_t paperName[128]{};
+            if (SendMessageW(paperCombo, CB_GETLBTEXT, index, (LPARAM)paperName) != CB_ERR)
+                st->paper = paperName;
+            st->marginCm = clampd(readDoubleEdit(hwnd, 2106), 0.0, 5.0);
+            st->copies = readIntEdit(hwnd, 2107);
+            st->customWidthCm = clampd(readDoubleEdit(hwnd, 2111), 1.0, 100.0);
+            st->customHeightCm = clampd(readDoubleEdit(hwnd, 2112), 1.0, 100.0);
+            savePrintSettings(*st);
+            st->print = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            st->print = false;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        st->print = false;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool showPrintDialog(PrintDialogState& st)
+{
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = PrintDialogWndProc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"ImgViewerPrintDialog";
+    if (!GetClassInfoW(hi, wc.lpszClassName, &wc))
+        RegisterClassW(&wc);
+
+    RECT pr{};
+    GetWindowRect(g_hMain, &pr);
+    RECT wr{ 0, 0, S(900), S(470) };
+    AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, TRUE, 0);
+    int winW = wr.right - wr.left;
+    int winH = wr.bottom - wr.top;
+    int x = pr.left + ((pr.right - pr.left) - winW) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - winH) / 2;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromRect(&pr, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        x = std::max((int)mi.rcWork.left,
+                     std::min(x, (int)(mi.rcWork.right - winW)));
+        y = std::max((int)mi.rcWork.top,
+                     std::min(y, (int)(mi.rcWork.bottom - winH)));
+    }
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME,
+        wc.lpszClassName, L"Print",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x, y, winW, winH, g_hMain, nullptr, hi, &st);
+    if (!hwnd) return false;
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    EnableWindow(g_hMain, FALSE);
+    SetForegroundWindow(hwnd);
+    MSG msg{};
+    while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hMain, TRUE);
+    SetForegroundWindow(g_hMain);
+    return st.print;
+}
+
+static void printCurrentImage()
+{
+    if (!g_hasImage) {
+        MessageBoxW(g_hMain, L"No image is currently open.",
+                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    PrintDialogState st{};
+    st.printer = getDefaultPrinterName();
+    loadPrintSettings(st);
+    if (st.printer.empty())
+        st.printer = getDefaultPrinterName();
+    if (!showPrintDialog(st) || st.printer.empty())
+        return;
+
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    dm.dmFields = DM_ORIENTATION | DM_COPIES | DM_PAPERSIZE;
+    dm.dmOrientation = st.landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+    dm.dmCopies = (short)std::max(1, st.copies);
+    dm.dmPaperSize = paperSizeCode(st.paper);
+    if (st.paper == L"Custom" ||
+        st.paper == L"10 x 15 cm" ||
+        st.paper == L"4 x 6 in") {
+        double paperW = 21.0, paperH = 29.7;
+        paperDimensions(st, paperW, paperH);
+        if (st.landscape) std::swap(paperW, paperH);
+        dm.dmFields |= DM_PAPERWIDTH | DM_PAPERLENGTH;
+        dm.dmPaperSize = DMPAPER_USER;
+        dm.dmPaperWidth = (short)std::max(1.0, paperW * 10.0);
+        dm.dmPaperLength = (short)std::max(1.0, paperH * 10.0);
+    }
+
+    HDC hdcPrint = CreateDCW(L"WINSPOOL", st.printer.c_str(), nullptr, &dm);
+    if (!hdcPrint)
+        hdcPrint = CreateDCW(L"WINSPOOL", nullptr, nullptr, nullptr);
+    if (!hdcPrint) return;
+
+    int physicalW = GetDeviceCaps(hdcPrint, PHYSICALWIDTH);
+    int physicalH = GetDeviceCaps(hdcPrint, PHYSICALHEIGHT);
+    int printerW = GetDeviceCaps(hdcPrint, HORZRES);
+    int printerH = GetDeviceCaps(hdcPrint, VERTRES);
+    int dpiX = GetDeviceCaps(hdcPrint, LOGPIXELSX);
+    int dpiY = GetDeviceCaps(hdcPrint, LOGPIXELSY);
+    int marginX = (int)(st.marginCm / 2.54 * dpiX + 0.5);
+    int marginY = (int)(st.marginCm / 2.54 * dpiY + 0.5);
+    int offsetX = (physicalW > printerW) ? (physicalW - printerW) / 2 : 0;
+    int offsetY = (physicalH > printerH) ? (physicalH - printerH) / 2 : 0;
+    int availW = std::max(1, printerW - marginX * 2);
+    int availH = std::max(1, printerH - marginY * 2);
+
+    int pxW, pxH;
+    if (st.fit) {
+        double fit = std::min((double)availW / g_natW,
+                              (double)availH / g_natH);
+        pxW = std::max(1, (int)(g_natW * fit + 0.5));
+        pxH = std::max(1, (int)(g_natH * fit + 0.5));
+    } else {
+        pxW = std::max(1, (int)(g_natW * dpiX / 96.0 + 0.5));
+        pxH = std::max(1, (int)(g_natH * dpiY / 96.0 + 0.5));
+        if (pxW > availW || pxH > availH) {
+            double fit = std::min((double)availW / pxW,
+                                  (double)availH / pxH);
+            pxW = std::max(1, (int)(pxW * fit + 0.5));
+            pxH = std::max(1, (int)(pxH * fit + 0.5));
+        }
+    }
+    pxW = std::min(pxW, MAX_PIX);
+    pxH = std::min(pxH, MAX_PIX);
+    double renderScale = (double)pxW / g_natW;
+
+    Bitmap* printBmp = nullptr;
+    if (g_magickOk)
+        printBmp = renderViaMagick(g_path, pxW, pxH, renderScale);
+    if (!printBmp)
+        printBmp = renderViaNanosvg(g_path, pxW, pxH, renderScale);
+    if (!printBmp) {
+        DeleteDC(hdcPrint);
+        MessageBoxW(g_hMain, L"Could not render the image for printing.",
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    DOCINFOW di{};
+    di.cbSize = sizeof(di);
+    di.lpszDocName = L"Img-Viewer image";
+
+    if (StartDocW(hdcPrint, &di) <= 0) {
+        delete printBmp;
+        DeleteDC(hdcPrint);
+        return;
+    }
+    for (int copy = 0; copy < st.copies; ++copy) {
+        if (StartPage(hdcPrint) <= 0) break;
+        {
+            Graphics g(hdcPrint);
+            g.SetPageUnit(UnitPixel);
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            int x = offsetX + marginX + (availW - pxW) / 2;
+            int y = offsetY + marginY + (availH - pxH) / 2;
+            g.DrawImage(printBmp, x, y, pxW, pxH);
+        }
+        if (EndPage(hdcPrint) <= 0) break;
+    }
+    EndDoc(hdcPrint);
+    delete printBmp;
+    DeleteDC(hdcPrint);
+}
+
+// Converts the current file to `fmt`, writing into the current directory (.\).
+static void convertTo(const std::wstring& fmt)
+{
+    if (!g_hasImage || !g_magickOk) return;
+
+    wchar_t cwd[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+
+    std::wstring base = PathFindFileNameW(g_path.c_str());
+    size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos) base = base.substr(0, dot);
+
+    std::wstring ext = fmt;
+    for (auto& c : ext) c = (wchar_t)towlower(c);
+    std::wstring out = std::wstring(cwd) + L"\\" + base + L"." + ext;
+
+    double scale = g_scale;
+    if (g_natW * scale > MAX_PIX) scale = (double)MAX_PIX / g_natW;
+    if (g_natH * scale > MAX_PIX) scale = (double)MAX_PIX / g_natH;
+    int density = std::min(3000, std::max(1, (int)(96.0 * scale + 0.5)));
+
+    std::wstring bgOpt = isOpaqueFormat(fmt) ? L" -background white -flatten"
+                                             : L" -background none";
+    // Force the coder via the FMT: prefix so the extension never matters.
+    std::wstring cmd = quote(g_magick) +
+        L" -density " + std::to_wstring(density) + bgOpt + L" " + quote(g_path) +
+        L" " + fmt + L":" + quote(out);
+
+    if (runHidden(cmd)) {
+        std::wstring msg = Ls(L"convert_ok", L"Converted to ") + fmt +
+                           L":\n\n" + out;
+        MessageBoxW(g_hMain, msg.c_str(),
+                    L"Img-Viewer — Convert", MB_ICONINFORMATION | MB_OK);
+    } else {
+        MessageBoxW(g_hMain,
+            (Ls(L"convert_fail", L"Could not convert to ") + fmt + L".").c_str(),
+            L"Img-Viewer — Convert", MB_ICONERROR | MB_OK);
+    }
+}
+
+// Drops down the format list (grouped A–Z) beneath the Convert button.
+static void showConvertMenu(HWND hwnd, HWND btn)
+{
+    if (!g_hasImage) {
+        MessageBoxW(hwnd, Ls(L"no_image", L"Open an SVG file first.").c_str(),
+                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    if (!g_magickOk) {
+        MessageBoxW(hwnd,
+            Ls(L"err_no_magick",
+               L"Converting requires ImageMagick. Place a portable copy in a "
+               L"\"magick\" folder next to Img-Viewer.exe (run add_magick.ps1).").c_str(),
+            L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    loadFormats();
+    if (g_formats.empty()) return;
+
+    HMENU menu = CreatePopupMenu();
+    for (size_t i = 0; i < g_formats.size(); ++i)
+        AppendMenuW(menu, MF_STRING, IDM_FMT_BASE + i, g_formats[i].c_str());
+
+    RECT rb;
+    GetWindowRect(btn, &rb);
+    SetForegroundWindow(hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                             rb.left, rb.bottom, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd >= IDM_FMT_BASE && cmd < IDM_FMT_BASE + (int)g_formats.size())
+        convertTo(g_formats[cmd - IDM_FMT_BASE]);
+}
+
+static void openDialog()
+{
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hMain;
+   ofn.lpstrFilter = L"All Supported Images\0*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp\0"
+                     L"SVG Files\0*.svg;*.svgz\0"
+                     L"PNG Files\0*.png\0"
+                     L"JPEG Files\0*.jpg;*.jpeg\0"
+                     L"BMP Files\0*.bmp\0"
+                     L"GIF Files\0*.gif\0"
+                     L"TIFF Files\0*.tiff;*.tif\0"
+                     L"WebP Files\0*.webp\0"
+                     L"All Files\0*.*\0\0";
+
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn))
+        loadFile(file, false);
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+static void ensureChecker()
+{
+    if (g_checker) return;
+    int l = 20;
+    g_checker = new Bitmap(l, l, PixelFormat32bppARGB);
+    Graphics g(g_checker);
+    SolidBrush light(Color(255, 200, 200, 200));
+    SolidBrush dark(Color(255, 128, 128, 128));
+    g.FillRectangle(&light, 0, 0, l, l);
+    g.FillRectangle(&dark, 0, 0, l / 2, l / 2);
+    g.FillRectangle(&dark, l / 2, l / 2, l / 2, l / 2);
+}
+
+static void drawSpinner(Graphics& g)
+{
+    int cx = (g_view.left + g_view.right) / 2;
+    int cy = (g_view.top + g_view.bottom) / 2;
+    int R = S(18), rr = S(3);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    for (int i = 0; i < 12; ++i) {
+        double a = (g_spinAngle - i * 30) * 3.14159265 / 180.0;
+        int x = cx + (int)(R * cos(a)) - rr;
+        int y = cy + (int)(R * sin(a)) - rr;
+        BYTE al = (BYTE)(255 * (1.0 - i / 12.0));
+        SolidBrush b(Color(al, 60, 60, 60));
+        g.FillEllipse(&b, x, y, rr * 2, rr * 2);
+    }
+}
+
+static void onPaint(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP mb = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ omb = SelectObject(mem, mb);
+
+    RECT tb{ 0, 0, rc.right, g_view.top };
+    FillRect(mem, &tb, GetSysColorBrush(COLOR_BTNFACE));
+
+    {
+        Graphics g(mem);
+        g.SetClip(Rect(g_view.left, g_view.top,
+                       g_view.right - g_view.left, g_view.bottom - g_view.top));
+
+        INT vx = (INT)g_view.left, vy = (INT)g_view.top;
+        INT vw = (INT)(g_view.right - g_view.left), vh = (INT)(g_view.bottom - g_view.top);
+        if (g_bg == 1) {
+            SolidBrush w(Color(255, 255, 255, 255));
+            g.FillRectangle(&w, vx, vy, vw, vh);
+        } else if (g_bg == 2) {
+            ensureChecker();
+            TextureBrush tbr(g_checker);
+            g.FillRectangle(&tbr, vx, vy, vw, vh);
+        } else {
+            SolidBrush n(Color(255, 250, 250, 250));
+            g.FillRectangle(&n, vx, vy, vw, vh);
+        }
+
+        if (g_hasImage && g_bmp) {
+            double f = g_scale / g_renderedScale;
+            double w = g_bmp->GetWidth() * f;
+            double h = g_bmp->GetHeight() * f;
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            RectF dst((REAL)g_offX, (REAL)g_offY, (REAL)w, (REAL)h);
+            g.DrawImage(g_bmp, dst);
+            if (g_dirFiles.size() > 1) {
+                FontFamily arrowFamily(L"Segoe UI Symbol");
+                Font arrowFont(&arrowFamily, (REAL)S(32),
+                               FontStyleRegular, UnitPixel);
+                SolidBrush arrowBrush(Color(255, 20, 20, 20));
+                StringFormat arrowFormat;
+                arrowFormat.SetAlignment(StringAlignmentCenter);
+                arrowFormat.SetLineAlignment(StringAlignmentCenter);
+                int d = S(44);
+                int cy = (g_view.top + g_view.bottom) / 2;
+                RectF leftBox((REAL)(g_view.left + S(12)),
+                              (REAL)(cy - d / 2),
+                              (REAL)d, (REAL)d);
+                RectF rightBox((REAL)(g_view.right - d - S(12)),
+                               (REAL)(cy - d / 2),
+                               (REAL)d, (REAL)d);
+                g.DrawString(L"\u25C1", -1, &arrowFont, leftBox,
+                             &arrowFormat, &arrowBrush);
+                g.DrawString(L"\u25B7", -1, &arrowFont, rightBox,
+                             &arrowFormat, &arrowBrush);
+            }
+        } else if (g_rendering) {
+            drawSpinner(g);
+        } else {
+            FontFamily ff(L"Segoe UI");
+            Font font(&ff, (REAL)S(12), FontStyleRegular, UnitPixel);
+            SolidBrush br(Color(255, 90, 90, 90));
+            StringFormat sf;
+            sf.SetAlignment(StringAlignmentCenter);
+            sf.SetLineAlignment(StringAlignmentCenter);
+            RectF box((REAL)g_view.left, (REAL)g_view.top,
+                      (REAL)(g_view.right - g_view.left),
+                      (REAL)(g_view.bottom - g_view.top));
+            g.DrawString(Ls(L"prompt", L"Open or drop an SVG file here.").c_str(),
+                         -1, &font, box, &sf, &br);
+        }
+
+    }
+
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+
+    SelectObject(mem, omb);
+    DeleteObject(mb);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+    refreshViewportArrows();
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+static void layout(HWND hwnd)
+{
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int pad = S(6), gap = S(4), btnH = S(28);
+    int right = rc.right - pad;
+    int x = pad, y = pad;
+    // Greedy one-by-one reflow: wrap to a new row whenever the next button
+    // would overflow, so the bar grows/shrinks a row at a time with the window.
+    for (auto& b : g_btns) {
+        int w = measureButton(b.text, b.icon >= 0);
+        if (x > pad && x + w > right) {
+            x = pad;
+            y += btnH + gap;
+        }
+        MoveWindow(b.hwnd, x, y, w, btnH, TRUE);
+        x += w + gap;
+    }
+    g_view.left = 0;
+    g_view.top = y + btnH + pad;
+    g_view.right = rc.right;
+        g_view.bottom = rc.bottom - S(32);
+    if (g_status)
+                MoveWindow(g_status, 0, rc.bottom - S(32), rc.right, S(32), TRUE);
+}
+
+// ---------------------------------------------------------------------------
+// Fonts
+// ---------------------------------------------------------------------------
+static HFONT makeFont(int pt, bool bold)
+{
+    int h = -MulDiv(pt, (int)g_dpi, 72);
+    return CreateFontW(h, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+}
+
+// ---------------------------------------------------------------------------
+// Command handling
+// ---------------------------------------------------------------------------
+static void onCommand(HWND hwnd, int id)
+{
+    switch (id) {
+    case IDC_OPEN:    openDialog(); break;
+    case IDC_PREVIOUS:
+        previousImage();
+        break;
+    case IDC_NEXT:
+        nextImage();
+        break;
+    case IDC_RELOAD:
+        if (g_hasImage) {
+            statFile(g_path, g_lastWrite, g_lastSize);
+            loadFile(g_path, true);
+        }
+        break;
+    case IDC_ZOOMOUT: zoomCenter(1.0 / 1.25); break;
+    case IDC_ZOOMIN:  zoomCenter(1.25); break;
+    case IDC_FIT:     fitView(); break;
+    case IDC_ACTUAL:  actualSize(); break;
+    case IDC_BG:
+        g_bg = (g_bg + 1) % 3;
+        for (auto& b : g_btns)
+            if (b.id == IDC_BG) {
+                const wchar_t* names[] = { L"Bg: None", L"Bg: White", L"Bg: Chequer" };
+                SetWindowTextW(b.hwnd, names[g_bg]);
+            }
+        invalidateView();
+        break;
+    case IDC_SAVEAS:  saveAs(); break;
+    case IDC_CONVERT: showConvertMenu(hwnd, GetDlgItem(hwnd, IDC_CONVERT)); break;
+    case IDC_PRINT:   printCurrentImage(); break;
+    case IDC_AUTO:
+        g_autoReload = !g_autoReload;
+        for (auto& b : g_btns)
+            if (b.id == IDC_AUTO)
+                SetWindowTextW(b.hwnd, g_autoReload ? L"Auto: On" : L"Auto: Off");
+        break;
+    case IDC_EXIT:    DestroyWindow(hwnd); break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure
+// ---------------------------------------------------------------------------
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        g_hMain = hwnd;
+        HDC dc = GetDC(hwnd);
+        g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(hwnd, dc);
+        g_fontBtn = makeFont(10, true);
+        g_fontUI = makeFont(10, false);
+        g_fontStatus = makeFont(16, true);
+        g_fontArrow = makeFont(18, false);
+        g_fontPrintLabel = makeFont(10, true);
+
+
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG,
+            (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(1)));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+            (LPARAM)LoadImageW(g_hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+
+        g_hTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+            hwnd, nullptr, g_hInst, nullptr);
+
+        g_btns = {
+            { IDC_OPEN,    L"Open",       BtnColor::Blue,  4,  L"Open an SVG file (Ctrl+O)" },
+            { IDC_RELOAD,  L"Reload",     BtnColor::Blue, -1,  L"Reload the current file from disk (F5)" },
+            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Blue, -1,  L"Zoom out (Ctrl+-, mouse wheel)" },
+            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Blue, -1,  L"Zoom in (Ctrl++, mouse wheel)" },
+            { IDC_FIT,     L"Fit",        BtnColor::Blue, -1,  L"Fit the image to the window" },
+            { IDC_ACTUAL,  L"1:1",        BtnColor::Blue, -1,  L"Show at actual size (100%)" },
+            { IDC_BG,      L"Bg: None",   BtnColor::Blue, -1,  L"Cycle background: none / white / chequer" },
+            { IDC_CONVERT, L"Convert",BtnColor::Blue,-1, L"Convert this file to another format (saved in the current folder)" },
+            { IDC_SAVEAS,  L"Save As\u2026",BtnColor::Green,-1, L"Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF" },
+            { IDC_PRINT,   L"Print",      BtnColor::Blue, -1,  L"Print the current image (native print dialog)" },
+            { IDC_AUTO,    L"Auto: On",   BtnColor::Blue, -1,  L"Auto-reload when the file changes on disk" },
+            { IDC_EXIT,    L"Exit",       BtnColor::Red,  -1,  L"Close Img-Viewer" },
+        };
+        for (auto& b : g_btns) {
+            b.hwnd = createButton(hwnd, b);
+            addTooltip(hwnd, b.hwnd, b.tip);
+        }
+        layout(hwnd);
+        createViewportArrows(hwnd);
+        g_status = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 0, 0, 0,
+            hwnd, nullptr, g_hInst, nullptr);
+        if (g_status && g_fontStatus)
+            SendMessageW(g_status, WM_SETFONT,
+                         (WPARAM)g_fontStatus, TRUE);
+        DragAcceptFiles(hwnd, TRUE);
+        SetTimer(hwnd, TID_POLL, 200, nullptr);
+        return 0;
+    }
+
+    case WM_SIZE:
+        layout(hwnd);
+        layoutViewportArrows();
+        if (g_hasImage)
+            fitView();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lp;
+        mmi->ptMinTrackSize.x = S(200);
+        mmi->ptMinTrackSize.y = S(240);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        onPaint(hwnd);
+        return 0;
+
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlType == ODT_BUTTON &&
+            dis->CtlID >= IDC_FIRST && dis->CtlID <= IDC_LAST) {
+            drawButton(dis);
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_COMMAND:
+        if (HIWORD(wp) == BN_CLICKED)
+            onCommand(hwnd, LOWORD(wp));
+        return 0;
+
+    case WM_MOUSEWHEEL: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (PtInRect(&g_view, pt)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            zoomCenter(delta > 0 ? 1.2 : 1.0 / 1.2);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (g_hasImage && g_dirFiles.size() > 1) {
+            int d = S(44);
+            int cy = (g_view.top + g_view.bottom) / 2;
+            RECT leftArrow{
+                g_view.left + S(12), cy - d / 2,
+                g_view.left + S(12) + d, cy + d / 2
+            };
+            RECT rightArrow{
+                g_view.right - d - S(12), cy - d / 2,
+                g_view.right - S(12), cy + d / 2
+            };
+            if (PtInRect(&leftArrow, pt)) {
+                previousImage();
+                return 0;
+            }
+            if (PtInRect(&rightArrow, pt)) {
+                nextImage();
+                return 0;
+            }
+        }
+        if (g_hasImage && PtInRect(&g_view, pt)) {
+            g_panning = true;
+            g_panStart = pt;
+            g_panOffX = g_offX;
+            g_panOffY = g_offY;
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+        if (g_panning) {
+            int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+            g_offX = g_panOffX + (mx - g_panStart.x);
+            g_offY = g_panOffY + (my - g_panStart.y);
+            invalidateView();
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_panning) {
+            g_panning = false;
+            ReleaseCapture();
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && g_hasImage) {
+            POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+            if (PtInRect(&g_view, pt)) {
+                SetCursor(LoadCursor(nullptr, g_panning ? IDC_SIZEALL : IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)wp;
+        wchar_t path[MAX_PATH];
+        if (DragQueryFileW(hd, 0, path, MAX_PATH)) {
+            std::wstring ext = lowerExt(path);
+            if (imageFileName(path))
+                loadFile(path, false);
+            else
+                MessageBoxW(hwnd, L"Only supported image files can be opened.",
+                    L"Img-Viewer", MB_ICONWARNING | MB_OK);
+        }
+        DragFinish(hd);
+        return 0;
+    }
+
+    case WM_APP_RENDERED: {
+        RenderResult* res = (RenderResult*)lp;
+        if (res->gen == g_latestGen) {
+            if (res->bmp) {
+                delete g_bmp;
+                g_bmp = res->bmp;
+                g_renderedScale = res->scale;
+            }
+            stopSpinner();
+            invalidateView();
+        } else {
+            delete res->bmp;
+        }
+        delete res;
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wp == TID_RENDER) {
+            KillTimer(hwnd, TID_RENDER);
+            doRender();
+        } else if (wp == TID_POLL) {
+            if (g_hasImage && g_autoReload) {
+                FILETIME wt; ULONGLONG sz;
+                if (statFile(g_path, wt, sz) &&
+                    (CompareFileTime(&wt, &g_lastWrite) != 0 || sz != g_lastSize)) {
+                    g_lastWrite = wt;
+                    g_lastSize = sz;
+                    loadFile(g_path, true);
+                }
+            }
+        } else if (wp == TID_SPIN) {
+            g_spinAngle = (g_spinAngle + 30) % 360;
+            if (!g_bmp) invalidateView();
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        if (wp == VK_LEFT) {
+            previousImage();
+            return 0;
+        }
+        if (wp == VK_RIGHT) {
+            nextImage();
+            return 0;
+        }
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            if (wp == 'O') { openDialog(); return 0; }
+            if (wp == VK_OEM_PLUS || wp == VK_ADD)      { zoomCenter(1.25); return 0; }
+            if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT){ zoomCenter(1.0 / 1.25); return 0; }
+            if (wp == '0') { actualSize(); return 0; }
+        }
+        if (wp == VK_F5) { onCommand(hwnd, IDC_RELOAD); return 0; }
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(hwnd, TID_POLL);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow)
+{
+    g_hInst = hInst;
+
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    GdiplusStartupInput gi;
+    GdiplusStartup(&g_gdiplusToken, &gi, nullptr);
+
+    resolveMagick();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"ImgViewerWindow";
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Img-Viewer",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(620),
+        nullptr, nullptr, hInst, nullptr);
+
+    g_worker = std::thread(workerMain);
+
+    // Optional file argument.
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        if (argc > 1 && fileExists(argv[1]))
+            loadFile(argv[1], false);
+        LocalFree(argv);
+    }
+
+    ShowWindow(hwnd, nShow);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    // Shut the worker down cleanly.
+    { std::lock_guard<std::mutex> lk(g_mx); g_quit = true; }
+    g_cv.notify_one();
+    if (g_worker.joinable()) g_worker.join();
+
+    delete g_bmp;
+    delete g_checker;
+    if (g_fontBtn) DeleteObject(g_fontBtn);
+    if (g_fontUI)  DeleteObject(g_fontUI);
+    if (g_fontStatus) DeleteObject(g_fontStatus);
+    if (g_fontArrow) DeleteObject(g_fontArrow);
+    if (g_fontPrintLabel) DeleteObject(g_fontPrintLabel);
+    GdiplusShutdown(g_gdiplusToken);
+    return (int)msg.wParam;
+}

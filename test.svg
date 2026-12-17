@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200" viewBox="0 0 300 200">
+  <rect width="300" height="200" fill="#2b3a55"/>
+  <circle cx="90" cy="100" r="55" fill="#e8b04b"/>
+  <rect x="150" y="45" width="110" height="110" rx="14" fill="#5ac8a8"/>
+  <text x="150" y="185" font-family="Segoe UI, Arial" font-size="22" fill="white" text-anchor="middle">SvgView test</text>
+</svg>

@@ -1,0 +1,19 @@
+# Build output
+*.exe
+*.o
+*.obj
+*.res
+*.log
+*_debug.txt
+
+# Test-only source
+ImgViewer_failtest.cpp
+
+# Windows temporary and empty placeholders
+thumbs.db
+xcf
+
+# External local workspace styling
+/MyStyle/
+MyStyle
+AI-notes.txt

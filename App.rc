@@ -1,0 +1,7 @@
+#include <windows.h>
+
+// Application icon (id 1 = the icon Explorer/taskbar show for the .exe).
+1 ICON "App.ico"
+
+// Embed the application manifest (DPI awareness + Common Controls v6).
+1 RT_MANIFEST "app.manifest"

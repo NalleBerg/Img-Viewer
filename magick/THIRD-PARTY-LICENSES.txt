@@ -1,0 +1,32 @@
+Img-Viewer bundles a slim copy of ImageMagick to rasterise and convert SVG files.
+Img-Viewer itself only *invokes* magick.exe as a separate process; it does not link
+these libraries.
+
+ImageMagick
+  License: the ImageMagick License (an Apache-2.0 derivative).
+  See License.txt and NOTICE.txt in this folder. Source: https://imagemagick.org
+
+Bundled delegate libraries (each under its own license, redistributed as
+separate, replaceable DLLs):
+
+  librsvg (CORE_RL_rsvg_)        LGPL-2.1+   https://gitlab.gnome.org/GNOME/librsvg
+  cairo   (CORE_RL_cairo_)       LGPL-2.1 / MPL-1.1  https://www.cairographics.org
+  GLib    (CORE_RL_glib_)        LGPL-2.1+   https://gitlab.gnome.org/GNOME/glib
+  Pango   (CORE_RL_pango_)       LGPL-2.1+   https://gitlab.gnome.org/GNOME/pango
+  gdk-pixbuf (CORE_RL_gdk-pixbuf_) LGPL-2.1+ https://gitlab.gnome.org/GNOME/gdk-pixbuf
+  libcroco (CORE_RL_croco_)      LGPL-2.1+   https://gitlab.gnome.org/Archive/libcroco
+  FriBidi (CORE_RL_fribidi_)     LGPL-2.1+   https://github.com/fribidi/fribidi
+  HarfBuzz (CORE_RL_harfbuzz_)   MIT         https://harfbuzz.github.io
+  FreeType (CORE_RL_freetype_)   FTL / GPLv2 https://freetype.org
+  libraqm (CORE_RL_raqm_)        MIT         https://github.com/HOST-Oman/libraqm
+  libxml2 (CORE_RL_xml_)         MIT         https://gitlab.gnome.org/GNOME/libxml2
+  lcms2   (CORE_RL_lcms_)        MIT         https://littlecms.com
+  libpng  (CORE_RL_png_)         libpng      http://www.libpng.org
+  libjpeg-turbo (CORE_RL_jpeg-turbo_) BSD/IJG https://libjpeg-turbo.org
+  libwebp (CORE_RL_webp_)        BSD         https://developers.google.com/speed/webp
+  libtiff (CORE_RL_tiff_)        libtiff/BSD http://www.libtiff.org
+  zlib/zip/bzip2/lzma/brotli     permissive  (compression support)
+
+Microsoft Visual C++ Runtime (vcruntime140*.dll, msvcp140*.dll, vcomp140.dll)
+  Redistributable under Microsoft's Visual C++ redistributable terms; required
+  by the MSVC-built magick.exe.
