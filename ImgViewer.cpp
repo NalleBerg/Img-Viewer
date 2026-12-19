@@ -419,15 +419,22 @@ static void postRequest(const RenderReq& r)
 // ---------------------------------------------------------------------------
 // Owner-draw toolbar buttons (MyStyle)
 // ---------------------------------------------------------------------------
-enum class BtnColor { Blue, Red, Green };
+enum class BtnColor { Blue, Red, Green, Purple, Teal, Orange, Indigo, Pink, Brown };
 struct BtnTriplet { COLORREF base, hover, pressed; };
 
 static BtnTriplet colorsFor(BtnColor c)
 {
     switch (c) {
-        case BtnColor::Red:   return { RGB(205,92,92),  RGB(220,120,120), RGB(180,70,70) };
-        case BtnColor::Green: return { RGB(70,140,70),  RGB(90,160,90),   RGB(50,120,50) };
-        default:              return { RGB(225,225,225), RGB(229,241,251), RGB(204,228,247) };
+        case BtnColor::Blue:   return { RGB(168,200,232), RGB(186,214,242), RGB(144,180,216) };
+        case BtnColor::Red:    return { RGB(232,168,168), RGB(242,188,188), RGB(212,144,144) };
+        case BtnColor::Green:  return { RGB(160,206,168), RGB(180,220,188), RGB(136,186,146) };
+        case BtnColor::Purple: return { RGB(194,168,226), RGB(210,190,238), RGB(172,144,208) };
+        case BtnColor::Teal:   return { RGB(152,210,210), RGB(174,224,224), RGB(128,190,190) };
+        case BtnColor::Orange: return { RGB(244,196,152), RGB(250,214,176), RGB(226,172,124) };
+        case BtnColor::Indigo: return { RGB(168,172,226), RGB(188,192,238), RGB(144,150,208) };
+        case BtnColor::Pink:   return { RGB(238,168,204), RGB(246,190,218), RGB(220,144,184) };
+        case BtnColor::Brown:  return { RGB(206,178,152), RGB(220,196,174), RGB(184,154,126) };
+        default:               return { RGB(225,225,225), RGB(229,241,251), RGB(204,228,247) };
     }
 }
 
@@ -473,12 +480,32 @@ static LRESULT CALLBACK ButtonProc(HWND h, UINT m, WPARAM w, LPARAM l,
     return DefSubclassProc(h, m, w, l);
 }
 
+static BtnColor colorForButton(int id, BtnColor fallback)
+{
+    switch (id) {
+        case IDC_OPEN:    return BtnColor::Blue;
+        case IDC_RELOAD:  return BtnColor::Teal;
+        case IDC_ZOOMOUT: return BtnColor::Purple;
+        case IDC_ZOOMIN:  return BtnColor::Purple;
+        case IDC_FIT:     return BtnColor::Indigo;
+        case IDC_ACTUAL:  return BtnColor::Blue;
+        case IDC_BG:      return BtnColor::Orange;
+        case IDC_CONVERT: return BtnColor::Pink;
+        case IDC_SAVEAS:  return BtnColor::Green;
+        case IDC_PRINT:   return BtnColor::Brown;
+        case IDC_AUTO:    return BtnColor::Teal;
+        case IDC_EXIT:    return BtnColor::Red;
+        default:          return fallback;
+    }
+}
+
 static HWND createButton(HWND parent, const BtnDef& def)
 {
     HWND b = CreateWindowExW(0, L"BUTTON", def.text.c_str(),
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 10, 10, parent, (HMENU)(INT_PTR)def.id, g_hInst, nullptr);
-    SetWindowLongPtrW(b, GWLP_USERDATA, (LONG_PTR)def.color);
+    SetWindowLongPtrW(b, GWLP_USERDATA,
+                      (LONG_PTR)colorForButton(def.id, def.color));
     if (def.icon >= 0) {
         HICON hi = nullptr;
         if (PrivateExtractIconsW(L"shell32.dll", def.icon, S(16), S(16), &hi, nullptr, 1, 0) > 0 && hi)
@@ -548,7 +575,8 @@ static void drawButton(LPDRAWITEMSTRUCT dis)
     wchar_t txt[128];
     GetWindowTextW(dis->hwndItem, txt, 128);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, (c == BtnColor::Blue) ? RGB(20, 20, 20) : RGB(255, 255, 255));
+    int lum = (int)(0.299 * GetRValue(bg) + 0.587 * GetGValue(bg) + 0.114 * GetBValue(bg));
+    SetTextColor(dc, (lum > 150) ? RGB(20, 20, 20) : RGB(255, 255, 255));
     HGDIOBJ of = SelectObject(dc, g_fontBtn);
     RECT tr{ contentLeft, rc.top, rc.right - S(3), rc.bottom };
     DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2236,17 +2264,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetMenu(hwnd, hMainMenu);
 
         g_btns = {
-            { IDC_OPEN,    L"Open",       BtnColor::Blue,  4,  L"Open an SVG file (Ctrl+O)" },
-            { IDC_RELOAD,  L"Reload",     BtnColor::Blue, 238, L"Reload the current file from disk (F5)" },
-            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Blue, 15,  L"Zoom out (Ctrl+-, mouse wheel)" },
-            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Blue, 16,  L"Zoom in (Ctrl++, mouse wheel)" },
-            { IDC_FIT,     L"Fit",        BtnColor::Blue, 21,  L"Fit the image to the window" },
-            { IDC_ACTUAL,  L"1:1",        BtnColor::Blue, 22,  L"Show at actual size (100%)" },
-            { IDC_BG,      L"Bg: None",   BtnColor::Blue, 23,  L"Cycle background: none / white / chequer" },
-            { IDC_CONVERT, L"Convert",BtnColor::Blue,71, L"Convert this file to another format (saved in the current folder)" },
+            { IDC_OPEN,    L"Open",       BtnColor::Blue,   4,  L"Open an SVG file (Ctrl+O)" },
+            { IDC_RELOAD,  L"Reload",     BtnColor::Teal,  238, L"Reload the current file from disk (F5)" },
+            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Purple, 15,  L"Zoom out (Ctrl+-, mouse wheel)" },
+            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Purple, 16,  L"Zoom in (Ctrl++, mouse wheel)" },
+            { IDC_FIT,     L"Fit",        BtnColor::Indigo, 21,  L"Fit the image to the window" },
+            { IDC_ACTUAL,  L"1:1",        BtnColor::Blue,   22,  L"Show at actual size (100%)" },
+            { IDC_BG,      L"Bg: None",   BtnColor::Orange, 23,  L"Cycle background: none / white / chequer" },
+            { IDC_CONVERT, L"Convert",BtnColor::Pink,71, L"Convert this file to another format (saved in the current folder)" },
             { IDC_SAVEAS,  L"Save As\u2026",BtnColor::Green,6, L"Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF" },
-            { IDC_PRINT,   L"Print",      BtnColor::Blue, 17,  L"Print the current image (native print dialog)" },
-            { IDC_AUTO,    L"Auto: On",   BtnColor::Blue, 143, L"Auto-reload when the file changes on disk" },
+            { IDC_PRINT,   L"Print",      BtnColor::Brown, 17,  L"Print the current image (native print dialog)" },
+            { IDC_AUTO,    L"Auto: On",   BtnColor::Teal, 143, L"Auto-reload when the file changes on disk" },
             { IDC_EXIT,    L"Exit",       BtnColor::Red,  132, L"Close Img-Viewer" },
         };
         for (auto& b : g_btns) {
