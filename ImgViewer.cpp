@@ -2144,6 +2144,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         AppendMenuW(hFileMenu, MF_STRING, IDC_OPEN, L"Open");
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVE, L"Save");
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVEAS, L"Save As\u2026");
+        AppendMenuW(hFileMenu, MF_STRING, IDC_PRINT, L"Print");
         AppendMenuW(hFileMenu, MF_STRING, IDC_RELOAD, L"Reload");
         HMENU hHelpMenu = CreatePopupMenu();
         AppendMenuW(hHelpMenu, MF_STRING, IDC_ABOUT, L"About Img-Viewer\u2026");
