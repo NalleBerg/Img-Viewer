@@ -16,6 +16,10 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <richedit.h>
+#ifndef MSFTEDIT_CLASS
+#define MSFTEDIT_CLASS L"RICHEDIT50W"
+#endif
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -58,10 +62,15 @@ using namespace Gdiplus;
 #define IDC_PRINT    1014
 #define IDC_ROTATE_COMBO 1015
 #define IDC_SAVE     1016
+#define IDC_ABOUT    1017
+#define IDC_ABOUT_RICH 2002
+#define IDC_ABOUT_OK   2003
 #define IDC_FIRST    IDC_OPEN
 #define IDC_LAST     IDC_PRINT
 
 #define IDM_FMT_BASE 40000   // popup menu ids for convert formats
+#define IDM_ABOUT    41000   // Help -> About
+#define IMGVIEWER_VERSION L"2026.12.10.09"
 
 #define WM_APP_RENDERED (WM_APP + 1)
 
@@ -1926,6 +1935,137 @@ static void handleRotateSelection(int index)
 // ---------------------------------------------------------------------------
 // Command handling
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// About dialog
+// ---------------------------------------------------------------------------
+static HWND g_aboutRich = nullptr;
+static HWND g_aboutOk = nullptr;
+
+static void aboutAppend(HWND h, const wchar_t* text, int pt, COLORREF color, bool bold, bool italic = false)
+{
+    CHARFORMAT2W cf{};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC;
+    lstrcpynW(cf.szFaceName, L"Segoe UI", LF_FACESIZE);
+    cf.yHeight = pt * 20;
+    cf.crTextColor = color;
+    cf.dwEffects = (bold ? CFE_BOLD : 0) | (italic ? CFE_ITALIC : 0);
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)text);
+}
+
+static void aboutFill(HWND h)
+{
+    CHARFORMAT2W cf{};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
+    lstrcpynW(cf.szFaceName, L"Segoe UI", LF_FACESIZE);
+    cf.yHeight = 10 * 20;
+    cf.crTextColor = RGB(30, 30, 30);
+    SendMessageW(h, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
+    SendMessageW(h, EM_SETBKGNDCOLOR, 0, (LPARAM)RGB(248, 250, 252));
+
+    aboutAppend(h, L"Img-Viewer\r\n", 24, RGB(0, 90, 170), true);
+    aboutAppend(h, L"Version 2026.12.10.09\r\n\r\n", 12, RGB(0, 125, 80), true);
+    aboutAppend(h, L"A small, portable Win32 image viewer.\r\n\r\n", 11, RGB(35, 35, 35), false);
+    aboutAppend(h, L"Features\r\n", 12, RGB(150, 70, 0), true);
+    aboutAppend(h, L"- Zoom and pan\r\n- Fit / 1:1 view\r\n- Background toggle\r\n- Automatic reload on disk change\r\n- Convert and save via ImageMagick\r\n\r\n", 10, RGB(45, 45, 45), false);
+    aboutAppend(h, L"Rendering: ", 10, RGB(80, 80, 80), true);
+    aboutAppend(h, L"bundled ImageMagick (librsvg) with nanosvg fallback.\r\n", 10, RGB(80, 80, 80), false);
+    aboutAppend(h, L"Style: ", 10, RGB(80, 80, 80), true);
+    aboutAppend(h, L"MyStyle owner-draw controls, DPI-aware sizing, GDI+ drawing.\r\n", 10, RGB(80, 80, 80), false);
+}
+
+static LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        g_aboutRich = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_NOHIDESEL,
+            0, 0, 0, 0, hwnd, nullptr, g_hInst, nullptr);
+        if (!g_aboutRich) return -1;
+        aboutFill(g_aboutRich);
+        SendMessageW(g_aboutRich, EM_SETREADONLY, TRUE, 0);
+        g_aboutOk = CreateWindowExW(0, L"BUTTON", L"OK",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDOK, g_hInst, nullptr);
+        if (g_aboutOk)
+            SendMessageW(g_aboutOk, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+        return 0;
+    }
+    case WM_SIZE: {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int m = S(14), bh = S(30), bw = S(90);
+        int richH = rc.bottom - m - bh - m;
+        if (richH < S(60)) richH = S(60);
+        if (g_aboutRich) MoveWindow(g_aboutRich, m, m, rc.right - 2 * m, richH, TRUE);
+        if (g_aboutOk) MoveWindow(g_aboutOk, rc.right - m - bw, m + richH + m, bw, bh, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_aboutRich = nullptr;
+        g_aboutOk = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void showAboutDialog(HWND owner)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AboutWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ImgViewerAboutWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    LoadLibraryW(L"Msftedit.dll");
+    int w = S(620), h = S(430);
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (owner) {
+        RECT rc; GetWindowRect(owner, &rc);
+        x = rc.left + ((rc.right - rc.left) - w) / 2;
+        y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    }
+    if (owner) EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ImgViewerAboutWnd", L"About Img-Viewer",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h, owner, nullptr, g_hInst, nullptr);
+    if (!dlg) {
+        if (owner) EnableWindow(owner, TRUE);
+        return;
+    }
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command handling
+// ---------------------------------------------------------------------------
 static void onCommand(HWND hwnd, int id)
 {
     switch (id) {
@@ -1965,6 +2105,8 @@ static void onCommand(HWND hwnd, int id)
             if (b.id == IDC_AUTO)
                 SetWindowTextW(b.hwnd, g_autoReload ? L"Auto: On" : L"Auto: Off");
         break;
+    case IDM_ABOUT:   showAboutDialog(hwnd); break;
+    case IDC_ABOUT:   showAboutDialog(hwnd); break;
     case IDC_EXIT:    DestroyWindow(hwnd); break;
     }
 }
@@ -2003,8 +2145,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVE, L"Save");
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVEAS, L"Save As\u2026");
         AppendMenuW(hFileMenu, MF_STRING, IDC_RELOAD, L"Reload");
+        HMENU hHelpMenu = CreatePopupMenu();
+        AppendMenuW(hHelpMenu, MF_STRING, IDC_ABOUT, L"About Img-Viewer\u2026");
         HMENU hMainMenu = CreateMenu();
         AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hFileMenu, L"File");
+        AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hHelpMenu, L"Help");
         SetMenu(hwnd, hMainMenu);
 
         g_btns = {
