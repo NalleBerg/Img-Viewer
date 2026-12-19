@@ -496,9 +496,21 @@ static int measureButton(const std::wstring& text, bool hasIcon)
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
     SelectObject(dc, of);
     ReleaseDC(g_hMain, dc);
-    int w = hasIcon ? (S(8) + S(16) + S(6) + sz.cx + S(10))
-                    : (S(10) + sz.cx + S(10));
-    return w < S(55) ? S(55) : w;
+    int w = hasIcon ? (S(3) + S(16) + S(3) + sz.cx + S(3))
+                    : (S(3) + sz.cx + S(3));
+    return w;
+}
+
+static int measureButtonHeight()
+{
+    HDC dc = GetDC(g_hMain);
+    HGDIOBJ of = SelectObject(dc, g_fontBtn);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, of);
+    ReleaseDC(g_hMain, dc);
+    int content = std::max(S(16), (int)tm.tmHeight);
+    return content + S(3) * 2;
 }
 
 static void drawButton(LPDRAWITEMSTRUCT dis)
@@ -525,12 +537,12 @@ static void drawButton(LPDRAWITEMSTRUCT dis)
     DeleteObject(pen);
 
     int iconSize = S(16);
-    int contentLeft = rc.left + S(10);
+    int contentLeft = rc.left + S(3);
     HICON hi = (HICON)GetPropW(dis->hwndItem, L"Icon");
     if (hi) {
         int iy = rc.top + ((rc.bottom - rc.top) - iconSize) / 2;
-        DrawIconEx(dc, rc.left + S(8), iy, hi, iconSize, iconSize, 0, nullptr, DI_NORMAL);
-        contentLeft = rc.left + S(8) + iconSize + S(6);
+        DrawIconEx(dc, rc.left + S(3), iy, hi, iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        contentLeft = rc.left + S(3) + iconSize + S(3);
     }
 
     wchar_t txt[128];
@@ -538,7 +550,7 @@ static void drawButton(LPDRAWITEMSTRUCT dis)
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, (c == BtnColor::Blue) ? RGB(20, 20, 20) : RGB(255, 255, 255));
     HGDIOBJ of = SelectObject(dc, g_fontBtn);
-    RECT tr{ contentLeft, rc.top, rc.right - S(6), rc.bottom };
+    RECT tr{ contentLeft, rc.top, rc.right - S(3), rc.bottom };
     DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(dc, of);
 }
@@ -1815,31 +1827,32 @@ static void layout(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int pad = S(6), gap = S(4), btnH = S(28);
+    int pad = S(6), gap = S(4);
+    int btnH = measureButtonHeight();
+    int comboH = S(28);
     int right = rc.right - pad;
+    int comboW = g_rotateCombo ? S(140) : 0;
+    int buttonRight = right;
+    if (g_rotateCombo) buttonRight = right - comboW - gap;
     int x = pad, y = pad;
     // Greedy one-by-one reflow: wrap to a new row whenever the next button
     // would overflow, so the bar grows/shrinks a row at a time with the window.
     for (auto& b : g_btns) {
         int w = measureButton(b.text, b.icon >= 0);
-        if (x > pad && x + w > right) {
+        if (x > pad && x + w > buttonRight) {
             x = pad;
             y += btnH + gap;
         }
         MoveWindow(b.hwnd, x, y, w, btnH, TRUE);
         x += w + gap;
     }
-    int comboW = S(140);
+    int lastH = btnH;
     if (g_rotateCombo) {
-        if (x > pad && x + comboW > right) {
-            x = pad;
-            y += btnH + gap;
-        }
-        MoveWindow(g_rotateCombo, x, y, comboW, btnH, TRUE);
-        x += comboW + gap;
+        MoveWindow(g_rotateCombo, right - comboW, pad, comboW, comboH, TRUE);
+        lastH = std::max(lastH, comboH);
     }
     g_view.left = 0;
-    g_view.top = y + btnH + pad;
+    g_view.top = y + lastH + pad;
     g_view.right = rc.right;
         g_view.bottom = rc.bottom - S(32);
     if (g_status)
@@ -2208,17 +2221,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         g_btns = {
             { IDC_OPEN,    L"Open",       BtnColor::Blue,  4,  L"Open an SVG file (Ctrl+O)" },
-            { IDC_RELOAD,  L"Reload",     BtnColor::Blue, -1,  L"Reload the current file from disk (F5)" },
-            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Blue, -1,  L"Zoom out (Ctrl+-, mouse wheel)" },
-            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Blue, -1,  L"Zoom in (Ctrl++, mouse wheel)" },
-            { IDC_FIT,     L"Fit",        BtnColor::Blue, -1,  L"Fit the image to the window" },
-            { IDC_ACTUAL,  L"1:1",        BtnColor::Blue, -1,  L"Show at actual size (100%)" },
-            { IDC_BG,      L"Bg: None",   BtnColor::Blue, -1,  L"Cycle background: none / white / chequer" },
-            { IDC_CONVERT, L"Convert",BtnColor::Blue,-1, L"Convert this file to another format (saved in the current folder)" },
-            { IDC_SAVEAS,  L"Save As\u2026",BtnColor::Green,-1, L"Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF" },
-            { IDC_PRINT,   L"Print",      BtnColor::Blue, -1,  L"Print the current image (native print dialog)" },
-            { IDC_AUTO,    L"Auto: On",   BtnColor::Blue, -1,  L"Auto-reload when the file changes on disk" },
-            { IDC_EXIT,    L"Exit",       BtnColor::Red,  -1,  L"Close Img-Viewer" },
+            { IDC_RELOAD,  L"Reload",     BtnColor::Blue, 238, L"Reload the current file from disk (F5)" },
+            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Blue, 15,  L"Zoom out (Ctrl+-, mouse wheel)" },
+            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Blue, 16,  L"Zoom in (Ctrl++, mouse wheel)" },
+            { IDC_FIT,     L"Fit",        BtnColor::Blue, 21,  L"Fit the image to the window" },
+            { IDC_ACTUAL,  L"1:1",        BtnColor::Blue, 22,  L"Show at actual size (100%)" },
+            { IDC_BG,      L"Bg: None",   BtnColor::Blue, 23,  L"Cycle background: none / white / chequer" },
+            { IDC_CONVERT, L"Convert",BtnColor::Blue,71, L"Convert this file to another format (saved in the current folder)" },
+            { IDC_SAVEAS,  L"Save As\u2026",BtnColor::Green,6, L"Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF" },
+            { IDC_PRINT,   L"Print",      BtnColor::Blue, 17,  L"Print the current image (native print dialog)" },
+            { IDC_AUTO,    L"Auto: On",   BtnColor::Blue, 143, L"Auto-reload when the file changes on disk" },
+            { IDC_EXIT,    L"Exit",       BtnColor::Red,  132, L"Close Img-Viewer" },
         };
         for (auto& b : g_btns) {
             b.hwnd = createButton(hwnd, b);
