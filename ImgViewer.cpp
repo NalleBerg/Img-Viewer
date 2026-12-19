@@ -682,7 +682,10 @@ static void scheduleRender()
     SetTimer(g_hMain, TID_RENDER, 120, nullptr);
 }
 
-static void fitView()
+// Computes the fit scale/offset, then either renders at once (used when a
+// freshly opened image must appear already at the correct size) or after the
+// usual short debounce (window resize, Fit button, wheel).
+static void applyFit(bool renderNow)
 {
     if (!g_hasImage) return;
     int vw = g_view.right - g_view.left;
@@ -694,8 +697,14 @@ static void fitView()
     double dw = g_natW * g_scale, dh = g_natH * g_scale;
     g_offX = g_view.left + (vw - dw) / 2.0;
     g_offY = g_view.top + (vh - dh) / 2.0;
-    scheduleRender();
+    if (renderNow) doRender();
+    else           scheduleRender();
     invalidateView();
+}
+
+static void fitView()
+{
+    applyFit(false);
 }
 
 static void actualSize()
@@ -862,8 +871,15 @@ static void loadFile(const std::wstring& path, bool keepView)
     wsprintfW(title, L"Img-Viewer — %s", PathFindFileNameW(path.c_str()));
     SetWindowTextW(g_hMain, title);
 
-    if (keepView) doRender();
-    else          fitView();
+    if (keepView) {
+        doRender();
+    } else {
+        // Drop the previous bitmap so nothing is drawn at the stale scale
+        // while the new image is being rendered at its fit size.
+        delete g_bmp;
+        g_bmp = nullptr;
+        applyFit(true);
+    }
 }
 
 // ---------------------------------------------------------------------------
