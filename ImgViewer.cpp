@@ -94,6 +94,7 @@ static HFONT     g_fontBtn = nullptr;
 static HFONT     g_fontUI  = nullptr;
 static HFONT     g_fontArrow = nullptr;
 static HFONT     g_fontPrintLabel = nullptr;
+static HFONT     g_fontMenu = nullptr;
 
 static std::map<std::wstring, std::wstring> g_loc;   // reserved for future locales
 
@@ -1856,6 +1857,38 @@ static HFONT makeFont(int pt, bool bold)
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 }
 
+static HHOOK g_menuHook = nullptr;
+
+// System menu font scaled up 15% on top of the previous 10% (≈26.5% over
+// the system default).
+static HFONT makeMenuFont()
+{
+    NONCLIENTMETRICSW ncm{};
+    ncm.cbSize = sizeof(ncm);
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+        LOGFONTW lf = ncm.lfMenuFont;
+        if (lf.lfHeight < 0)
+            lf.lfHeight = -MulDiv(-lf.lfHeight, 1265, 1000);
+        else
+            lf.lfHeight = MulDiv(lf.lfHeight, 1265, 1000);
+        return CreateFontIndirectW(&lf);
+    }
+    return makeFont(10, false);
+}
+
+// Applies g_fontMenu to every menu window (menu bar and popups).
+static LRESULT CALLBACK menuFontHookProc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND && g_fontMenu) {
+        wchar_t cls[16]{};
+        if (GetClassNameW((HWND)wp, cls, 16) && lstrcmpW(cls, L"#32768") == 0) {
+            SendMessageW((HWND)wp, WM_SETFONT, (WPARAM)g_fontMenu, TRUE);
+            PostMessageW((HWND)wp, WM_SETFONT, (WPARAM)g_fontMenu, TRUE);
+        }
+    }
+    return CallNextHookEx(g_menuHook, code, wp, lp);
+}
+
 // Rotates/flips current image and overwrites the file on disk.
 static void applyRotation(const std::wstring& op)
 {
@@ -2104,6 +2137,13 @@ static void onCommand(HWND hwnd, int id)
         for (auto& b : g_btns)
             if (b.id == IDC_AUTO)
                 SetWindowTextW(b.hwnd, g_autoReload ? L"Auto: On" : L"Auto: Off");
+        if (g_hMain) {
+            HMENU hMainMenu = GetMenu(g_hMain);
+            HMENU hEditMenu = hMainMenu ? GetSubMenu(hMainMenu, 1) : nullptr;
+            if (hEditMenu)
+                ModifyMenuW(hEditMenu, 5, MF_BYPOSITION | MF_STRING, IDC_AUTO,
+                            g_autoReload ? L"Auto: On" : L"Auto: Off");
+        }
         break;
     case IDM_ABOUT:   showAboutDialog(hwnd); break;
     case IDC_ABOUT:   showAboutDialog(hwnd); break;
@@ -2127,6 +2167,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_fontStatus = makeFont(16, true);
         g_fontArrow = makeFont(18, false);
         g_fontPrintLabel = makeFont(10, true);
+        g_fontMenu = makeMenuFont();
+        g_menuHook = SetWindowsHookExW(WH_CBT, menuFontHookProc, nullptr,
+                                       GetCurrentThreadId());
 
 
         SendMessageW(hwnd, WM_SETICON, ICON_BIG,
@@ -2146,10 +2189,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVEAS, L"Save As\u2026");
         AppendMenuW(hFileMenu, MF_STRING, IDC_PRINT, L"Print");
         AppendMenuW(hFileMenu, MF_STRING, IDC_RELOAD, L"Reload");
+        AppendMenuW(hFileMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hFileMenu, MF_STRING, IDC_EXIT, L"Exit");
+        HMENU hEditMenu = CreatePopupMenu();
+        AppendMenuW(hEditMenu, MF_STRING, IDC_ZOOMOUT, L"Zoom \u2212");
+        AppendMenuW(hEditMenu, MF_STRING, IDC_ZOOMIN, L"Zoom +");
+        AppendMenuW(hEditMenu, MF_STRING, IDC_FIT, L"Fit");
+        AppendMenuW(hEditMenu, MF_STRING, IDC_ACTUAL, L"1:1");
+        AppendMenuW(hEditMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hEditMenu, MF_STRING, IDC_AUTO, L"Auto: On");
         HMENU hHelpMenu = CreatePopupMenu();
         AppendMenuW(hHelpMenu, MF_STRING, IDC_ABOUT, L"About Img-Viewer\u2026");
         HMENU hMainMenu = CreateMenu();
         AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hFileMenu, L"File");
+        AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hEditMenu, L"Edit");
         AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hHelpMenu, L"Help");
         SetMenu(hwnd, hMainMenu);
 
@@ -2423,7 +2476,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow)
 
     HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Img-Viewer",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(620),
+        CW_USEDEFAULT, CW_USEDEFAULT, S(1350), S(930),
         nullptr, nullptr, hInst, nullptr);
 
     g_worker = std::thread(workerMain);
@@ -2458,6 +2511,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow)
     if (g_fontStatus) DeleteObject(g_fontStatus);
     if (g_fontArrow) DeleteObject(g_fontArrow);
     if (g_fontPrintLabel) DeleteObject(g_fontPrintLabel);
+    if (g_menuHook) {
+        UnhookWindowsHookEx(g_menuHook);
+        g_menuHook = nullptr;
+    }
+    if (g_fontMenu) {
+        DeleteObject(g_fontMenu);
+        g_fontMenu = nullptr;
+    }
     GdiplusShutdown(g_gdiplusToken);
     return (int)msg.wParam;
 }
