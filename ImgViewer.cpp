@@ -1892,14 +1892,19 @@ static void layout(HWND hwnd)
     }
     int lastH = btnH;
     if (g_rotateCombo) {
-        // Always keep the combo flush with the right window edge, 2 px inset.
-        int comboX = rc.right - comboW - S(2);
-        int comboY = pad;
+        int comboX, comboY;
         if (y > pad) {
-            // Wrapped toolbar: stay on the second line beside the last button
-            // (Exit) vertically, but flush with the right edge.
+            // Wrapped toolbar: keep the combo on the last button row, but
+            // pin it flush with the right window edge (2 px inset),
+            // vertically centred with that row.
+            comboX = rc.right - comboW - S(2);
             comboY = y + (btnH - comboH) / 2;
             if (comboY < y) comboY = y;
+        } else {
+            // Single line: keep the combo flush with the right window edge.
+            comboX = rc.right - comboW - S(2);
+            comboY = pad + (btnH - comboH) / 2;
+            if (comboY < pad) comboY = pad;
         }
         MoveWindow(g_rotateCombo, comboX, comboY, comboW, comboH, TRUE);
         lastH = std::max(lastH, comboH);
