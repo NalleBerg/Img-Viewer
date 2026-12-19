@@ -56,6 +56,8 @@ using namespace Gdiplus;
 #define IDC_PREVIOUS 1012
 #define IDC_NEXT     1013
 #define IDC_PRINT    1014
+#define IDC_ROTATE_COMBO 1015
+#define IDC_SAVE     1016
 #define IDC_FIRST    IDC_OPEN
 #define IDC_LAST     IDC_PRINT
 
@@ -568,12 +570,27 @@ static double   g_panOffX = 0, g_panOffY = 0;
 static FILETIME  g_lastWrite{};
 static ULONGLONG g_lastSize = 0;
 
+static std::vector<std::wstring> g_undoBackups;
+
 static RECT     g_view{};           // client rect below the toolbar
 static Bitmap*  g_checker = nullptr;
 static HWND     g_prevBtn = nullptr;
 static HWND     g_nextBtn = nullptr;
 static HWND     g_status = nullptr;
+static HWND     g_rotateCombo = nullptr;
 static HFONT     g_fontStatus = nullptr;
+
+static LRESULT CALLBACK rotateComboSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                            UINT_PTR, DWORD_PTR)
+{
+    if (msg == WM_KEYDOWN && wp == 'Z' &&
+        (GetKeyState(VK_CONTROL) & 0x8000) &&
+        g_hMain) {
+        SendMessageW(g_hMain, WM_KEYDOWN, 'Z', 0);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
 
 static void refreshViewportArrows()
 {
@@ -797,9 +814,19 @@ static void createViewportArrows(HWND hwnd)
     g_nextBtn = nullptr;
 }
 
+static void clearUndoBackup()
+{
+    for (const std::wstring& backup : g_undoBackups) {
+        if (!backup.empty()) DeleteFileW(backup.c_str());
+    }
+    g_undoBackups.clear();
+}
+
 static void loadFile(const std::wstring& path, bool keepView)
 {
     if (!fileExists(path)) return;
+    if (!g_path.empty() && !fullPathMatch(g_path, path))
+        clearUndoBackup();
     g_path = path;
     refreshDirectoryList(path);
     int w, h;
@@ -874,6 +901,52 @@ static void saveAs()
     else
         MessageBoxW(g_hMain, Ls(L"save_fail", L"Conversion failed.").c_str(),
                     L"Img-Viewer", MB_ICONERROR | MB_OK);
+}
+
+static void saveCurrent()
+{
+    if (!g_hasImage) return;
+    std::wstring ext = lowerExt(g_path);
+    if (!(ext == L"png" || ext == L"jpg" || ext == L"jpeg" || ext == L"bmp" ||
+          ext == L"gif" || ext == L"tif" || ext == L"tiff" || ext == L"webp" ||
+          ext == L"psd" || ext == L"tga" || ext == L"pcx" || ext == L"ppm" ||
+          ext == L"pgm" || ext == L"pbm" || ext == L"pnm")) {
+        saveAs();
+        return;
+    }
+    if (!g_magickOk) {
+        MessageBoxW(g_hMain,
+            Ls(L"err_no_magick",
+               L"Converting requires ImageMagick. Place a portable copy in a "
+               L"magick folder next to Img-Viewer.exe (run add_magick.ps1).").c_str(),
+            L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    std::wstring tmp = g_path + L".imgviewer.save.tmp." + ext;
+    DeleteFileW(tmp.c_str());
+    double scale = g_scale;
+    if (g_natW * scale > MAX_PIX) scale = (double)MAX_PIX / g_natW;
+    if (g_natH * scale > MAX_PIX) scale = (double)MAX_PIX / g_natH;
+    int pxW = std::max(1, (int)(g_natW * scale + 0.5));
+    int pxH = std::max(1, (int)(g_natH * scale + 0.5));
+    int density = std::min(3000, std::max(1, (int)(96.0 * scale + 0.5)));
+    bool opaque = (ext == L"jpg" || ext == L"jpeg" || ext == L"bmp" ||
+                   ext == L"tif" || ext == L"tiff" || ext == L"pcx" ||
+                   ext == L"ppm" || ext == L"pgm" || ext == L"pbm" || ext == L"pnm");
+    std::wstring bgOpt = opaque ? L" -background white -flatten" : L" -background none";
+    std::wstring cmd = quote(g_magick) +
+        L" -density " + std::to_wstring(density) + bgOpt + L" " + quote(g_path) +
+        L" -resize " + std::to_wstring(pxW) + L"x" + std::to_wstring(pxH) +
+        L" " + quote(tmp);
+    if (runHidden(cmd) &&
+        MoveFileExW(tmp.c_str(), g_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        statFile(g_path, g_lastWrite, g_lastSize);
+        loadFile(g_path, true);
+    } else {
+        DeleteFileW(tmp.c_str());
+        MessageBoxW(g_hMain, Ls(L"save_fail", L"Save failed.").c_str(),
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+    }
 }
 
 struct PrintDialogState {
@@ -1746,6 +1819,15 @@ static void layout(HWND hwnd)
         MoveWindow(b.hwnd, x, y, w, btnH, TRUE);
         x += w + gap;
     }
+    int comboW = S(140);
+    if (g_rotateCombo) {
+        if (x > pad && x + comboW > right) {
+            x = pad;
+            y += btnH + gap;
+        }
+        MoveWindow(g_rotateCombo, x, y, comboW, btnH, TRUE);
+        x += comboW + gap;
+    }
     g_view.left = 0;
     g_view.top = y + btnH + pad;
     g_view.right = rc.right;
@@ -1763,6 +1845,82 @@ static HFONT makeFont(int pt, bool bold)
     return CreateFontW(h, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+}
+
+// Rotates/flips current image and overwrites the file on disk.
+static void applyRotation(const std::wstring& op)
+{
+    if (!g_hasImage) return;
+    if (!g_magickOk) {
+        MessageBoxW(g_hMain, Ls(L"err_no_magick",
+            L"Rotation requires ImageMagick. Place a portable copy in a "
+            L"\"magick\" folder next to Img-Viewer.exe (run add_magick.ps1).").c_str(),
+            L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    std::wstring backup = g_path + L".imgviewer.undo." +
+                          std::to_wstring(g_undoBackups.size() + 1);
+    DeleteFileW(backup.c_str());
+    if (!CopyFileW(g_path.c_str(), backup.c_str(), FALSE)) {
+        MessageBoxW(g_hMain, L"Undo setup failed: could not back up the file.",
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    std::wstring tmp = g_path + L".imgviewer.tmp." + lowerExt(g_path);
+    std::wstring cmd = quote(g_magick) + L" " + quote(g_path) + L" " + op + L" " + quote(tmp);
+    if (runHidden(cmd)) {
+        if (!MoveFileExW(tmp.c_str(), g_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp.c_str());
+            DeleteFileW(backup.c_str());
+            MessageBoxW(g_hMain, Ls(L"rotate_fail", L"Could not replace the file on disk.").c_str(),
+                        L"Img-Viewer", MB_ICONERROR | MB_OK);
+            return;
+        }
+        g_undoBackups.push_back(backup);
+        loadFile(g_path, true);
+    } else {
+        DeleteFileW(backup.c_str());
+        MessageBoxW(g_hMain, Ls(L"rotate_fail", L"Rotation failed.").c_str(),
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+    }
+}
+
+static void undoLastEdit()
+{
+    if (g_undoBackups.empty())
+        return;
+    std::wstring backup = g_undoBackups.back();
+    if (backup.empty() || !fileExists(backup))
+        return;
+
+    std::wstring tmp = g_path + L".imgviewer.undo.tmp." + lowerExt(g_path);
+    DeleteFileW(tmp.c_str());
+    if (!CopyFileW(backup.c_str(), tmp.c_str(), FALSE)) {
+        MessageBoxW(g_hMain, L"Undo failed: could not restore the file.",
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+        return;
+    }
+    if (!MoveFileExW(tmp.c_str(), g_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        MessageBoxW(g_hMain, L"Undo failed: could not replace the file on disk.",
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+        return;
+    }
+    DeleteFileW(backup.c_str());
+    g_undoBackups.pop_back();
+    loadFile(g_path, true);
+}
+
+static void handleRotateSelection(int index)
+{
+    switch (index) {
+        case 1: applyRotation(L"-rotate 90"); break;
+        case 2: applyRotation(L"-rotate -90"); break;
+        case 3: applyRotation(L"-rotate 180"); break;
+        case 4: applyRotation(L"-flop"); break;
+        default: break;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1797,6 +1955,7 @@ static void onCommand(HWND hwnd, int id)
             }
         invalidateView();
         break;
+    case IDC_SAVE:    saveCurrent(); break;
     case IDC_SAVEAS:  saveAs(); break;
     case IDC_CONVERT: showConvertMenu(hwnd, GetDlgItem(hwnd, IDC_CONVERT)); break;
     case IDC_PRINT:   printCurrentImage(); break;
@@ -1839,6 +1998,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
             hwnd, nullptr, g_hInst, nullptr);
 
+        HMENU hFileMenu = CreatePopupMenu();
+        AppendMenuW(hFileMenu, MF_STRING, IDC_OPEN, L"Open");
+        AppendMenuW(hFileMenu, MF_STRING, IDC_SAVE, L"Save");
+        AppendMenuW(hFileMenu, MF_STRING, IDC_SAVEAS, L"Save As\u2026");
+        AppendMenuW(hFileMenu, MF_STRING, IDC_RELOAD, L"Reload");
+        HMENU hMainMenu = CreateMenu();
+        AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hFileMenu, L"File");
+        SetMenu(hwnd, hMainMenu);
+
         g_btns = {
             { IDC_OPEN,    L"Open",       BtnColor::Blue,  4,  L"Open an SVG file (Ctrl+O)" },
             { IDC_RELOAD,  L"Reload",     BtnColor::Blue, -1,  L"Reload the current file from disk (F5)" },
@@ -1857,6 +2025,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             b.hwnd = createButton(hwnd, b);
             addTooltip(hwnd, b.hwnd, b.tip);
         }
+        g_rotateCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            0, 0, S(160), S(200),
+            hwnd, (HMENU)(UINT_PTR)IDC_ROTATE_COMBO, g_hInst, nullptr);
+        if (g_rotateCombo)
+            SetWindowSubclass(g_rotateCombo, rotateComboSubclass, 1, 0);
+        SendMessageW(g_rotateCombo, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        const wchar_t* rotateItems[] = {
+            L"Flip/Turn/Mirror",
+            L"Turn Right 90\u00b0",
+            L"Turn Left 90\u00b0",
+            L"Turn 180\u00b0",
+            L"Mirror"
+        };
+        for (const wchar_t* item : rotateItems)
+            SendMessageW(g_rotateCombo, CB_ADDSTRING, 0, (LPARAM)item);
+        SendMessageW(g_rotateCombo, CB_SETCURSEL, 0, 0);
         layout(hwnd);
         createViewportArrows(hwnd);
         g_status = CreateWindowExW(0, L"STATIC", L"",
@@ -1903,7 +2088,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_COMMAND:
-        if (HIWORD(wp) == BN_CLICKED)
+        if (HIWORD(wp) == CBN_SELCHANGE && LOWORD(wp) == IDC_ROTATE_COMBO) {
+            int index = (int)SendMessageW(g_rotateCombo, CB_GETCURSEL, 0, 0);
+            handleRotateSelection(index);
+            SendMessageW(g_rotateCombo, CB_SETCURSEL, 0, 0);
+            SendMessageW(g_rotateCombo, CB_SHOWDROPDOWN, FALSE, 0);
+            return 0;
+        }
+        if (HIWORD(wp) == BN_CLICKED || HIWORD(wp) == 0)
             onCommand(hwnd, LOWORD(wp));
         return 0;
 
@@ -2038,6 +2230,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (GetKeyState(VK_CONTROL) & 0x8000) {
             if (wp == 'O') { openDialog(); return 0; }
+            if (wp == 'Z') { undoLastEdit(); return 0; }
             if (wp == VK_OEM_PLUS || wp == VK_ADD)      { zoomCenter(1.25); return 0; }
             if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT){ zoomCenter(1.0 / 1.25); return 0; }
             if (wp == '0') { actualSize(); return 0; }
@@ -2047,6 +2240,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         KillTimer(hwnd, TID_POLL);
+        clearUndoBackup();
         PostQuitMessage(0);
         return 0;
     }

@@ -16,6 +16,7 @@ exit /b 0
 
 :: ---------------------------------------------------------------------------
 :build
+taskkill /IM Img-Viewer.exe /F >nul 2>&1
 echo === [1/4] windres App.rc ===
 windres App.rc -O coff -o App_res.o
 if %errorlevel% neq 0 exit /b 1
@@ -31,7 +32,7 @@ if %errorlevel% neq 0 exit /b 1
 echo === [4/4] link (static, portable) ===
 g++ ImgViewer.o nanosvg_impl.o App_res.o -o Img-Viewer.exe ^
     -static -static-libgcc -static-libstdc++ -mwindows -municode -s ^
-    -lgdiplus -lcomctl32 -lcomdlg32 -lwinspool -lshlwapi -lshell32 -lole32 -loleaut32 -luuid -lgdi32 -luser32
+    -lgdiplus -lcomctl32 -lcomdlg32 -lwinspool -lshlwapi -lshell32 -lole32 -loleaut32 -luuid -lgdi32 -luser32 -pthread
 if %errorlevel% neq 0 exit /b 1
 
 exit /b 0
