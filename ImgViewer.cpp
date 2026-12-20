@@ -583,6 +583,39 @@ static void drawButton(LPDRAWITEMSTRUCT dis)
     SelectObject(dc, of);
 }
 
+static void drawComboItem(LPDRAWITEMSTRUCT dis)
+{
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF bg = selected ? RGB(204, 228, 247) : RGB(255, 255, 255);
+    HBRUSH b = CreateSolidBrush(bg);
+    FillRect(dc, &rc, b);
+    DeleteObject(b);
+
+    wchar_t txt[128] = {0};
+    if (dis->itemID == (UINT)-1) {
+        int sel = (int)SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0);
+        if (sel >= 0)
+            SendMessageW(dis->hwndItem, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)txt);
+    } else {
+        SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, (LPARAM)txt);
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+    // Dropdown text must be pure black AND boldface so it stays clearly visible.
+    HGDIOBJ of = SelectObject(dc, g_fontBtn ? g_fontBtn : g_fontUI);
+    SetTextColor(dc, RGB(0, 0, 0));
+    RECT tr = rc;
+    tr.left += S(4);
+    DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SetTextColor(dc, RGB(0, 0, 0));
+    SelectObject(dc, of);
+
+    if (dis->itemState & ODS_FOCUS)
+        DrawFocusRect(dc, &rc);
+}
+
 static void addTooltip(HWND parent, HWND ctrl, const std::wstring& text)
 {
     if (!g_hTip || text.empty()) return;
@@ -638,6 +671,13 @@ static LRESULT CALLBACK rotateComboSubclass(HWND hwnd, UINT msg, WPARAM wp, LPAR
         g_hMain) {
         SendMessageW(g_hMain, WM_KEYDOWN, 'Z', 0);
         return 0;
+    }
+    if (msg == WM_CTLCOLORLISTBOX || msg == WM_CTLCOLOREDIT ||
+        msg == WM_CTLCOLORSTATIC) {
+        HDC hdc = (HDC)wp;
+        SetTextColor(hdc, RGB(0, 0, 0));
+        SetBkColor(hdc, RGB(255, 255, 255));
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
@@ -1892,17 +1932,28 @@ static void layout(HWND hwnd)
     }
     int lastH = btnH;
     if (g_rotateCombo) {
-        int comboX, comboY;
-        if (y > pad) {
-            // Wrapped toolbar: keep the combo on the last button row, but
-            // pin it flush with the right window edge (2 px inset),
-            // vertically centred with that row.
-            comboX = rc.right - comboW - S(2);
-            comboY = y + (btnH - comboH) / 2;
-            if (comboY < y) comboY = y;
+        // Keep the combo 2 px inside the right edge of the window.
+        int comboX = (int)rc.right - comboW - S(2);
+        if (comboX < pad) comboX = pad;
+
+        // Anchor the combo to the Exit button's actual row so it drops down
+        // beside Exit whenever the toolbar wraps to two or more lines.
+        int exitTop = y;
+        HWND exitBtn = GetDlgItem(hwnd, IDC_EXIT);
+        RECT exitRc{};
+        if (exitBtn && GetWindowRect(exitBtn, &exitRc)) {
+            POINT pt{ exitRc.left, exitRc.top };
+            ScreenToClient(hwnd, &pt);
+            exitTop = pt.y;
+        }
+
+        int comboY;
+        if (exitTop > pad) {
+            // Wrapped toolbar: place the combo on the Exit row.
+            comboY = exitTop + (btnH - comboH) / 2;
+            if (comboY < exitTop) comboY = exitTop;
         } else {
-            // Single line: keep the combo flush with the right window edge.
-            comboX = rc.right - comboW - S(2);
+            // Single line: vertically centre beside the buttons.
             comboY = pad + (btnH - comboH) / 2;
             if (comboY < pad) comboY = pad;
         }
@@ -2296,12 +2347,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             addTooltip(hwnd, b.hwnd, b.tip);
         }
         g_rotateCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
+            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
             0, 0, S(160), S(200),
             hwnd, (HMENU)(UINT_PTR)IDC_ROTATE_COMBO, g_hInst, nullptr);
         if (g_rotateCombo)
             SetWindowSubclass(g_rotateCombo, rotateComboSubclass, 1, 0);
-        SendMessageW(g_rotateCombo, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        // Bold font on the combo itself so item height and closed-field text
+        // match the black+bold owner-draw used in drawComboItem.
+        SendMessageW(g_rotateCombo, WM_SETFONT, (WPARAM)g_fontBtn, TRUE);
+        if (g_rotateCombo) {
+            SendMessageW(g_rotateCombo, CB_SETITEMHEIGHT,
+                         (WPARAM)-1, (LPARAM)S(20));
+            SendMessageW(g_rotateCombo, CB_SETITEMHEIGHT,
+                         (WPARAM)0, (LPARAM)S(20));
+        }
         const wchar_t* rotateItems[] = {
             L"Flip/Turn/Mirror",
             L"Turn Right 90\u00b0",
@@ -2352,6 +2412,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (dis->CtlType == ODT_BUTTON &&
             dis->CtlID >= IDC_FIRST && dis->CtlID <= IDC_LAST) {
             drawButton(dis);
+            return TRUE;
+        }
+        if (dis->CtlType == ODT_COMBOBOX && dis->CtlID == IDC_ROTATE_COMBO) {
+            drawComboItem(dis);
             return TRUE;
         }
         break;
