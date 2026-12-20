@@ -63,10 +63,11 @@ using namespace Gdiplus;
 #define IDC_ROTATE_COMBO 1015
 #define IDC_SAVE     1016
 #define IDC_ABOUT    1017
+#define IDC_DELETE   1018
 #define IDC_ABOUT_RICH 2002
 #define IDC_ABOUT_OK   2003
 #define IDC_FIRST    IDC_OPEN
-#define IDC_LAST     IDC_PRINT
+#define IDC_LAST     IDC_DELETE
 
 #define IDM_FMT_BASE 40000   // popup menu ids for convert formats
 #define IDM_ABOUT    41000   // Help -> About
@@ -485,6 +486,7 @@ static BtnColor colorForButton(int id, BtnColor fallback)
     switch (id) {
         case IDC_OPEN:    return BtnColor::Blue;
         case IDC_RELOAD:  return BtnColor::Teal;
+        case IDC_DELETE:  return BtnColor::Red;
         case IDC_ZOOMOUT: return BtnColor::Purple;
         case IDC_ZOOMIN:  return BtnColor::Purple;
         case IDC_FIT:     return BtnColor::Indigo;
@@ -896,6 +898,68 @@ static void updateImageStatus()
                         std::to_wstring(g_dirFiles.size());
     
     SetWindowTextW(g_status, text.c_str());
+}
+
+static void deleteCurrentImage()
+{
+    if (!g_hasImage || g_path.empty()) return;
+
+    std::wstring name = PathFindFileNameW(g_path.c_str());
+    std::wstring msg = L"Delete \"" + name + L"\"?\n\n"
+        L"The file will be moved to the Windows Recycle Bin.";
+    if (MessageBoxW(g_hMain, msg.c_str(), L"Img-Viewer \u2014 Delete",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+
+    std::wstring opPath = g_path;
+    opPath.push_back(L'\0');
+    opPath.push_back(L'\0');
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = g_hMain;
+    op.wFunc = FO_DELETE;
+    op.pFrom = opPath.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+
+    int rc = SHFileOperationW(&op);
+    if (rc != 0 || op.fAnyOperationsAborted) {
+        MessageBoxW(g_hMain, L"Could not move the file to the Recycle Bin.",
+                    L"Img-Viewer", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    int idx = g_dirIndex;
+    if (idx < 0 || idx >= (int)g_dirFiles.size() ||
+        !fullPathMatch(g_dirFiles[idx], g_path)) {
+        idx = -1;
+        for (int i = 0; i < (int)g_dirFiles.size(); ++i) {
+            if (fullPathMatch(g_dirFiles[i], g_path)) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx >= 0 && idx < (int)g_dirFiles.size())
+        g_dirFiles.erase(g_dirFiles.begin() + idx);
+
+    if (g_dirFiles.empty()) {
+        delete g_bmp;
+        g_bmp = nullptr;
+        g_hasImage = false;
+        g_path.clear();
+        g_dirIndex = -1;
+        g_natW = g_natH = 0;
+        updateImageStatus();
+        invalidateView();
+        MessageBoxW(g_hMain, L"There are no more images in this folder.",
+                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+
+    if (idx < 0 || idx >= (int)g_dirFiles.size())
+        idx = 0;
+    g_dirIndex = idx;
+    loadFile(g_dirFiles[g_dirIndex], false);
 }
 
 #define IDC_PREVIOUS 1012
@@ -2237,6 +2301,7 @@ static void onCommand(HWND hwnd, int id)
             loadFile(g_path, true);
         }
         break;
+    case IDC_DELETE:  deleteCurrentImage(); break;
     case IDC_ZOOMOUT: zoomCenter(1.0 / 1.25); break;
     case IDC_ZOOMIN:  zoomCenter(1.25); break;
     case IDC_FIT:     fitView(); break;
@@ -2311,6 +2376,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         AppendMenuW(hFileMenu, MF_STRING, IDC_SAVEAS, L"Save As\u2026");
         AppendMenuW(hFileMenu, MF_STRING, IDC_PRINT, L"Print");
         AppendMenuW(hFileMenu, MF_STRING, IDC_RELOAD, L"Reload");
+        AppendMenuW(hFileMenu, MF_STRING, IDC_DELETE, L"Delete");
         AppendMenuW(hFileMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hFileMenu, MF_STRING, IDC_EXIT, L"Exit");
         HMENU hEditMenu = CreatePopupMenu();
@@ -2340,6 +2406,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             { IDC_SAVEAS,  L"Save As\u2026",BtnColor::Green,6, L"Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF" },
             { IDC_PRINT,   L"Print",      BtnColor::Brown, 17,  L"Print the current image (native print dialog)" },
             { IDC_AUTO,    L"Auto: On",   BtnColor::Teal, 143, L"Auto-reload when the file changes on disk" },
+            { IDC_DELETE,  L"Delete",     BtnColor::Red,   101, L"Move the current file to the Recycle Bin" },
             { IDC_EXIT,    L"Exit",       BtnColor::Red,  132, L"Close Img-Viewer" },
         };
         for (auto& b : g_btns) {
