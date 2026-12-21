@@ -1,0 +1,84 @@
+# Img-Viewer locale — English (United Kingdom)
+# Format: key=value (UTF-8, one entry per line, '#' starts a comment)
+
+lang_name=English (United Kingdom)
+app_title=Img-Viewer — %s
+
+prompt=Open or drop an SVG file here.
+
+# Toolbar buttons
+btn_open=Open
+btn_reload=Reload
+btn_zoomout=Zoom −
+btn_zoomin=Zoom +
+btn_fit=Fit
+btn_actual=1:1
+btn_bg_none=Bg: None
+btn_bg_white=Bg: White
+btn_bg_chequer=Bg: Chequer
+btn_convert=Convert
+btn_saveas=Save As…
+btn_print=Print
+btn_auto_on=Auto: On
+btn_auto_off=Auto: Off
+btn_delete=Delete
+btn_exit=Exit
+
+# Toolbar tooltips
+tip_open=Open an SVG file (Ctrl+O)
+tip_reload=Reload the current file from disk (F5)
+tip_zoomout=Zoom out (Ctrl+-, mouse wheel)
+tip_zoomin=Zoom in (Ctrl++, mouse wheel)
+tip_fit=Fit the image to the window
+tip_actual=Show at actual size (100%)
+tip_bg=Cycle background: none / white / chequer
+tip_convert=Convert this file to another format (saved in the current folder)
+tip_saveas=Convert and save to PNG/JPEG/WebP/BMP/GIF/TIFF
+tip_print=Print the current image (native print dialog)
+tip_auto=Auto-reload when the file changes on disk
+tip_delete=Move the current file to the Recycle Bin
+tip_exit=Close Img-Viewer
+
+# Menus
+menu_file=File
+menu_edit=Edit
+menu_help=Help
+menu_open=Open
+menu_save=Save
+menu_saveas=Save As…
+menu_print=Print
+menu_reload=Reload
+menu_delete=Delete
+menu_exit=Exit
+menu_zoomout=Zoom −
+menu_zoomin=Zoom +
+menu_fit=Fit
+menu_actual=1:1
+menu_auto_on=Auto: On
+menu_auto_off=Auto: Off
+menu_about=About Img-Viewer…
+
+# Rotate combo entries
+rotate_header=Flip/Turn/Mirror
+rotate_right=Turn Right 90°
+rotate_left=Turn Left 90°
+rotate_180=Turn 180°
+rotate_mirror=Mirror
+
+# Delete confirmation
+delete_title=Img-Viewer — Delete
+delete_heading=Delete "%s"?
+delete_detail=The file will be moved to the Windows Recycle Bin.
+delete_button=Delete
+cancel_button=Cancel
+err_delete_fail=Could not move the file to the Recycle Bin.
+msg_no_more_images=There are no more images in this folder.
+
+# Messages
+err_no_magick=Converting requires ImageMagick. Place a portable copy in a "magick" folder next to Img-Viewer.exe (run add_magick.ps1).
+save_ok=Saved: 
+save_fail=Conversion failed.
+convert_ok=Converted to 
+convert_fail=Could not convert to 
+no_image=Open an SVG file first.
+rotate_fail=Rotation failed.

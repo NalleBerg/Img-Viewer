@@ -151,6 +151,56 @@ static std::wstring lowerExt(const std::wstring& path)
     return e;
 }
 
+// Loads locale/en_GB.txt next to the executable into g_loc.
+// Format: key=value, one per line, '#' starts a comment, UTF-8 (BOM ok).
+static void loadLocale()
+{
+    g_loc.clear();
+    std::wstring path = exeDir() + L"\\locale\\en_GB.txt";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
+        CloseHandle(h);
+        return;
+    }
+    std::string buf((size_t)sz.QuadPart, 0);
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, &buf[0], (DWORD)sz.QuadPart, &rd, nullptr);
+    CloseHandle(h);
+    if (!ok) return;
+    size_t start = 0;
+    if (buf.size() >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF)
+        start = 3;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf.data() + start,
+                                   (int)(buf.size() - start), nullptr, 0);
+    if (wlen <= 0) return;
+    std::wstring wtext(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, buf.data() + start,
+                        (int)(buf.size() - start), &wtext[0], wlen);
+    size_t pos = 0;
+    while (pos <= wtext.size()) {
+        size_t nl = wtext.find(L'\n', pos);
+        std::wstring line = (nl == std::wstring::npos) ? wtext.substr(pos)
+                                                       : wtext.substr(pos, nl - pos);
+        pos = (nl == std::wstring::npos) ? wtext.size() + 1 : nl + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t first = line.find_first_not_of(L" \t");
+        if (first == std::wstring::npos) continue;
+        if (line[first] == L'#') continue;
+        size_t eq = line.find(L'=', first);
+        if (eq == std::wstring::npos) continue;
+        std::wstring key = line.substr(first, eq - first);
+        while (!key.empty() && (key.back() == L' ' || key.back() == L'\t'))
+            key.pop_back();
+        std::wstring val = line.substr(eq + 1);
+        if (!val.empty() && val[0] == L' ') val.erase(0, 1);
+        if (!key.empty()) g_loc[key] = val;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ImageMagick discovery + portable environment
 // ---------------------------------------------------------------------------
@@ -508,9 +558,10 @@ static HWND createButton(HWND parent, const BtnDef& def)
         0, 0, 10, 10, parent, (HMENU)(INT_PTR)def.id, g_hInst, nullptr);
     SetWindowLongPtrW(b, GWLP_USERDATA,
                       (LONG_PTR)colorForButton(def.id, def.color));
-    if (def.icon >= 0) {
+    int iconIdx = (def.id == IDC_ZOOMOUT || def.id == IDC_ZOOMIN) ? 22 : def.icon;
+    if (iconIdx >= 0) {
         HICON hi = nullptr;
-        if (PrivateExtractIconsW(L"shell32.dll", def.icon, S(16), S(16), &hi, nullptr, 1, 0) > 0 && hi)
+        if (PrivateExtractIconsW(L"shell32.dll", iconIdx, S(16), S(16), &hi, nullptr, 1, 0) > 0 && hi)
             SetPropW(b, L"Icon", hi);
     }
     SetWindowSubclass(b, ButtonProc, 0, 0);
@@ -525,9 +576,9 @@ static int measureButton(const std::wstring& text, bool hasIcon)
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
     SelectObject(dc, of);
     ReleaseDC(g_hMain, dc);
-    int w = hasIcon ? (S(3) + S(16) + S(3) + sz.cx + S(3))
-                    : (S(3) + sz.cx + S(3));
-    return w;
+    int w = hasIcon ? (S(8) + S(16) + S(6) + sz.cx + S(10))
+                    : (S(10) + sz.cx + S(10));
+    return w < S(55) ? S(55) : w;
 }
 
 static int measureButtonHeight()
@@ -581,7 +632,9 @@ static void drawButton(LPDRAWITEMSTRUCT dis)
     SetTextColor(dc, (lum > 150) ? RGB(20, 20, 20) : RGB(255, 255, 255));
     HGDIOBJ of = SelectObject(dc, g_fontBtn);
     RECT tr{ contentLeft, rc.top, rc.right - S(3), rc.bottom };
-    DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    // Centre the label horizontally in the remaining space (text fit is
+    // measured by measureButton). Single-line + vertical centring.
+    DrawTextW(dc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(dc, of);
 }
 
@@ -900,15 +953,171 @@ static void updateImageStatus()
     SetWindowTextW(g_status, text.c_str());
 }
 
+struct ConfirmState {
+    std::wstring title;
+    std::wstring heading;
+    std::wstring detail;
+    bool confirmed;
+};
+
+static LRESULT CALLBACK ConfirmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    ConfirmState* st =
+        (ConfirmState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = (CREATESTRUCTW*)lp;
+        st = (ConfirmState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
+        BtnDef del{ 2201, L"Delete", BtnColor::Red, -1, L"" };
+        BtnDef cancel{ 2202, L"Cancel", BtnColor::Blue, -1, L"" };
+        createButton(hwnd, del);
+        createButton(hwnd, cancel);
+        return 0;
+    }
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int bw = S(96), bh = S(32), margin = S(14);
+        HWND bDel = GetDlgItem(hwnd, 2201);
+        HWND bCancel = GetDlgItem(hwnd, 2202);
+        if (bCancel)
+            MoveWindow(bCancel, rc.right - margin - bw,
+                        rc.bottom - margin - bh, bw, bh, TRUE);
+        if (bDel)
+            MoveWindow(bDel, rc.right - margin - bw * 2 - S(8),
+                        rc.bottom - margin - bh, bw, bh, TRUE);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+
+        POINT tri[3] = {
+            { S(36), S(24) }, { S(16), S(60) }, { S(56), S(60) }
+        };
+        HBRUSH yellow = CreateSolidBrush(RGB(255, 205, 40));
+        HPEN edge = CreatePen(PS_SOLID, 1, RGB(190, 140, 0));
+        HGDIOBJ oldBrush = SelectObject(dc, yellow);
+        HGDIOBJ oldPen = SelectObject(dc, edge);
+        Polygon(dc, tri, 3);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(yellow);
+        DeleteObject(edge);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(20, 20, 20));
+        HGDIOBJ oldFont = SelectObject(dc, g_fontArrow ? g_fontArrow : g_fontBtn);
+        RECT mark{ S(16), S(28), S(56), S(62) };
+        DrawTextW(dc, L"!", -1, &mark,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(dc, g_fontBtn);
+        SetTextColor(dc, RGB(20, 20, 20));
+        if (st) {
+            RECT hr{ S(74), S(22), rc.right - S(18), S(50) };
+            DrawTextW(dc, st->heading.c_str(), -1, &hr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(dc, g_fontUI);
+            RECT dr{ S(74), S(54), rc.right - S(18), rc.bottom - S(64) };
+            DrawTextW(dc, st->detail.c_str(), -1, &dr,
+                      DT_LEFT | DT_WORDBREAK);
+        }
+        SelectObject(dc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 2201) {
+            if (st) st->confirmed = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == 2202 || LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlID == 2201 || dis->CtlID == 2202) {
+            drawButton(dis);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool showConfirmMyStyle(HWND owner, const std::wstring& title,
+                                const std::wstring& heading,
+                                const std::wstring& detail)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ConfirmWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"ImgViewerConfirmWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    ConfirmState st{ title, heading, detail, false };
+    int w = S(470), h = S(200);
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (owner) {
+        RECT rc;
+        GetWindowRect(owner, &rc);
+        x = rc.left + ((rc.right - rc.left) - w) / 2;
+        y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    }
+    if (owner) EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME,
+        L"ImgViewerConfirmWnd", title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h, owner, nullptr, g_hInst, &st);
+    if (!dlg) {
+        if (owner) EnableWindow(owner, TRUE);
+        return false;
+    }
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    return st.confirmed;
+}
+
 static void deleteCurrentImage()
 {
     if (!g_hasImage || g_path.empty()) return;
 
     std::wstring name = PathFindFileNameW(g_path.c_str());
-    std::wstring msg = L"Delete \"" + name + L"\"?\n\n"
-        L"The file will be moved to the Windows Recycle Bin.";
-    if (MessageBoxW(g_hMain, msg.c_str(), L"Img-Viewer \u2014 Delete",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+    std::wstring heading = L"Delete \"" + name + L"\"?";
+    std::wstring detail = L"The file will be moved to the Windows Recycle Bin.";
+    if (!showConfirmMyStyle(g_hMain, L"Img-Viewer \u2014 Delete",
+                            heading, detail))
         return;
 
     std::wstring opPath = g_path;
@@ -1214,6 +1423,51 @@ static std::wstring printIniPath()
     std::wstring dir = std::wstring(appData) + L"\\Img-Viewer";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\Img-Viewer.ini";
+}
+
+// ---------------------------------------------------------------------------
+// Last-used folder persistence (written immediately on every folder change,
+// so the setting survives a crash or power loss).
+// ---------------------------------------------------------------------------
+static std::wstring folderOf(const std::wstring& path)
+{
+    wchar_t buf[MAX_PATH]{};
+    wcsncpy(buf, path.c_str(), MAX_PATH - 1);
+    PathRemoveFileSpecW(buf);
+    return buf;
+}
+
+static void loadLastFolder(std::wstring& dir)
+{
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    wchar_t buf[MAX_PATH]{};
+    if (GetPrivateProfileStringW(L"Folders", L"LastDir", L"",
+                                 buf, MAX_PATH, ini.c_str()) > 0)
+        dir = buf;
+}
+
+static void saveLastFolder(const std::wstring& dir)
+{
+    if (dir.empty()) return;
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    WritePrivateProfileStringW(L"Folders", L"LastDir", dir.c_str(), ini.c_str());
+}
+
+// Open-dialog hook: fires on every folder change inside the shell dialog.
+static UINT_PTR CALLBACK openDialogHook(HWND, UINT msg, WPARAM, LPARAM lp)
+{
+    if (msg == WM_NOTIFY) {
+        LPOFNOTIFYW ofn = (LPOFNOTIFYW)lp;
+        if (ofn && ofn->hdr.code == CDN_FOLDERCHANGE) {
+            wchar_t folder[MAX_PATH]{};
+            if (SendMessageW(ofn->hdr.hwndFrom, CDM_GETFOLDERPATH,
+                             MAX_PATH, (LPARAM)folder) > 0)
+                saveLastFolder(folder);
+        }
+    }
+    return 0;
 }
 
 static void loadPrintSettings(PrintDialogState& st)
@@ -1827,9 +2081,13 @@ static void showConvertMenu(HWND hwnd, HWND btn)
 static void openDialog()
 {
     wchar_t file[MAX_PATH] = L"";
+    std::wstring initialDir;
+    loadLastFolder(initialDir);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hMain;
+    if (!initialDir.empty())
+        ofn.lpstrInitialDir = initialDir.c_str();
    ofn.lpstrFilter = L"All Supported Images\0*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp\0"
                      L"SVG Files\0*.svg;*.svgz\0"
                      L"PNG Files\0*.png\0"
@@ -1842,9 +2100,13 @@ static void openDialog()
 
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn))
+    ofn.lpfnHook = openDialogHook;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                OFN_ENABLEHOOK;
+    if (GetOpenFileNameW(&ofn)) {
+        saveLastFolder(folderOf(file));
         loadFile(file, false);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2397,8 +2659,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_btns = {
             { IDC_OPEN,    L"Open",       BtnColor::Blue,   4,  L"Open an SVG file (Ctrl+O)" },
             { IDC_RELOAD,  L"Reload",     BtnColor::Teal,  238, L"Reload the current file from disk (F5)" },
-            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Purple, 15,  L"Zoom out (Ctrl+-, mouse wheel)" },
-            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Purple, 16,  L"Zoom in (Ctrl++, mouse wheel)" },
+            { IDC_ZOOMOUT, L"Zoom \u2212",BtnColor::Purple, 22,  L"Zoom out (Ctrl+-, mouse wheel)" },
+            { IDC_ZOOMIN,  L"Zoom +",     BtnColor::Purple, 22,  L"Zoom in (Ctrl++, mouse wheel)" },
             { IDC_FIT,     L"Fit",        BtnColor::Indigo, 21,  L"Fit the image to the window" },
             { IDC_ACTUAL,  L"1:1",        BtnColor::Blue,   22,  L"Show at actual size (100%)" },
             { IDC_BG,      L"Bg: None",   BtnColor::Orange, 23,  L"Cycle background: none / white / chequer" },
