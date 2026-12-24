@@ -22,10 +22,15 @@
 #endif
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <commdlg.h>
 #include <winspool.h>
 #include <objidl.h>
+#include <objbase.h>
+#include <shobjidl.h>
 #include <gdiplus.h>
+#include "MyStyle/API/filepicker_api.h"
 
 #include <string>
 #include <vector>
@@ -292,7 +297,8 @@ static void loadFormats()
     g_formatsLoaded = true;
     g_formats = {
         L"PNG", L"JPG", L"JPEG", L"WEBP", L"GIF", L"BMP", L"TIFF", L"TIF",
-        L"PSD", L"TGA", L"PCX", L"MIFF", L"PPM", L"PGM", L"PBM", L"PNM", L"DIB"
+        L"PSD", L"TGA", L"PCX", L"MIFF", L"PPM", L"PGM", L"PBM", L"PNM", L"DIB",
+        L"SVG"
     };
 }
 
@@ -576,8 +582,8 @@ static int measureButton(const std::wstring& text, bool hasIcon)
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
     SelectObject(dc, of);
     ReleaseDC(g_hMain, dc);
-    int w = hasIcon ? (S(8) + S(16) + S(6) + sz.cx + S(10))
-                    : (S(10) + sz.cx + S(10));
+    int w = hasIcon ? (S(8) + S(16) + S(6) + sz.cx + S(16))
+                    : (S(16) + sz.cx + S(16));
     return w < S(55) ? S(55) : w;
 }
 
@@ -949,7 +955,15 @@ static void updateImageStatus()
     }
     std::wstring text = std::to_wstring(g_dirIndex + 1) + L"/" +
                         std::to_wstring(g_dirFiles.size());
-    
+    static HFONT s_statusFont = nullptr;
+    if (!s_statusFont) {
+        LOGFONTW lf{};
+        lf.lfHeight = -MulDiv(14, GetDeviceCaps(GetDC(g_status), LOGPIXELSY), 72);
+        lf.lfWeight = FW_BOLD;
+        wcscpy(lf.lfFaceName, L"Segoe UI");
+        s_statusFont = CreateFontIndirectW(&lf);
+    }
+    SendMessageW(g_status, WM_SETFONT, (WPARAM)s_statusFont, TRUE);
     SetWindowTextW(g_status, text.c_str());
 }
 
@@ -1109,6 +1123,149 @@ static bool showConfirmMyStyle(HWND owner, const std::wstring& title,
     return st.confirmed;
 }
 
+struct InfoState {
+    std::wstring title;
+    std::wstring heading;
+    std::wstring detail;
+};
+
+static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    InfoState* st =
+        (InfoState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = (CREATESTRUCTW*)lp;
+        st = (InfoState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
+        BtnDef ok{ 2203, L"OK", BtnColor::Blue, -1, L"" };
+        createButton(hwnd, ok);
+        return 0;
+    }
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int bw = S(96), bh = S(32), margin = S(14);
+        HWND bOk = GetDlgItem(hwnd, 2203);
+        if (bOk)
+            MoveWindow(bOk, rc.right - margin - bw,
+                       rc.bottom - margin - bh, bw, bh, TRUE);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+
+        int cx = S(36), cy = S(42), rad = S(22);
+        HBRUSH blue = CreateSolidBrush(RGB(0, 120, 215));
+        HPEN edge = CreatePen(PS_SOLID, 1, RGB(0, 100, 180));
+        HGDIOBJ oldBrush = SelectObject(dc, blue);
+        HGDIOBJ oldPen = SelectObject(dc, edge);
+        Ellipse(dc, cx - rad, cy - rad, cx + rad, cy + rad);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(blue);
+        DeleteObject(edge);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        HGDIOBJ oldFont = SelectObject(dc, g_fontArrow ? g_fontArrow : g_fontBtn);
+        RECT mark{ cx - rad, cy - rad, cx + rad, cy + rad };
+        DrawTextW(dc, L"i", -1, &mark,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(dc, g_fontBtn);
+        SetTextColor(dc, RGB(20, 20, 20));
+        if (st) {
+            RECT hr{ S(74), S(22), rc.right - S(18), S(50) };
+            DrawTextW(dc, st->heading.c_str(), -1, &hr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (!st->detail.empty()) {
+                SelectObject(dc, g_fontUI);
+                RECT dr{ S(74), S(54), rc.right - S(18), rc.bottom - S(64) };
+                DrawTextW(dc, st->detail.c_str(), -1, &dr,
+                          DT_LEFT | DT_WORDBREAK);
+            }
+        }
+        SelectObject(dc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 2203 || LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (dis->CtlID == 2203) {
+            drawButton(dis);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void showInfoMyStyle(HWND owner, const std::wstring& title,
+                            const std::wstring& heading,
+                            const std::wstring& detail)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = InfoWndProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"ImgViewerInfoWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    InfoState st{ title, heading, detail };
+    int w = S(470), h = S(160);
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (owner) {
+        RECT rc;
+        GetWindowRect(owner, &rc);
+        x = rc.left + ((rc.right - rc.left) - w) / 2;
+        y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+    }
+    if (owner) EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME,
+        L"ImgViewerInfoWnd", title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h, owner, nullptr, g_hInst, &st);
+    if (!dlg) {
+        if (owner) EnableWindow(owner, TRUE);
+        return;
+    }
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+}
+
 static void deleteCurrentImage()
 {
     if (!g_hasImage || g_path.empty()) return;
@@ -1174,16 +1331,79 @@ static void deleteCurrentImage()
 #define IDC_PREVIOUS 1012
 #define IDC_NEXT     1013
 
+static int arrowSize()
+{
+    return S(34);
+}
+
+static void applyArrowRegion(HWND btn)
+{
+    if (!btn) return;
+    SetWindowRgn(btn, nullptr, TRUE);
+}
+
 static void layoutViewportArrows()
 {
-    (void)g_hMain;
+    if (!g_prevBtn || !g_nextBtn) return;
+    if (IsRectEmpty(&g_view)) return;
+    int d = arrowSize();
+    int top = g_view.top + ((g_view.bottom - g_view.top) - d) / 2;
+    int pad = S(10);
+    MoveWindow(g_prevBtn, g_view.left + pad, top, d, d, TRUE);
+    MoveWindow(g_nextBtn, g_view.right - pad - d, top, d, d, TRUE);
+    applyArrowRegion(g_prevBtn);
+    applyArrowRegion(g_nextBtn);
 }
 
 static void createViewportArrows(HWND hwnd)
 {
-    (void)hwnd;
-    g_prevBtn = nullptr;
-    g_nextBtn = nullptr;
+    if (!hwnd || (g_prevBtn && g_nextBtn)) return;
+    int d = arrowSize();
+    if (!g_prevBtn) {
+        g_prevBtn = CreateWindowExW(0, L"BUTTON", L"",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_FLAT,
+            0, 0, d, d, hwnd, (HMENU)(INT_PTR)IDC_PREVIOUS, g_hInst, nullptr);
+    }
+    if (!g_nextBtn) {
+        g_nextBtn = CreateWindowExW(0, L"BUTTON", L"",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | BS_FLAT,
+            0, 0, d, d, hwnd, (HMENU)(INT_PTR)IDC_NEXT, g_hInst, nullptr);
+    }
+    applyArrowRegion(g_prevBtn);
+    applyArrowRegion(g_nextBtn);
+    layoutViewportArrows();
+}
+
+// Owner-draw painter for the round previous/next viewport buttons.
+static void drawViewportArrow(const DRAWITEMSTRUCT* dis)
+{
+    if (!dis) return;
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool isNext   = dis->CtlID == IDC_NEXT;
+
+    SetBkMode(hdc, TRANSPARENT);
+    COLORREF glyphColor = disabled
+        ? RGB(160, 160, 160)
+        : pressed ? RGB(120, 120, 120) : RGB(35, 35, 35);
+    SetTextColor(hdc, glyphColor);
+
+    int arrowHeight = -MulDiv(18, (int)g_dpi, 72);
+    HFONT arrowFont = CreateFontW(arrowHeight, 0, 0, 0, FW_BOLD, 0, 0, 0,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
+    HFONT oldFont = (HFONT)SelectObject(hdc, arrowFont);
+    const wchar_t* glyph = isNext ? L"\u25B7" : L"\u25C1";
+    DrawTextW(hdc, glyph, -1, &rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, oldFont);
+    DeleteObject(arrowFont);
 }
 
 static void clearUndoBackup()
@@ -1243,6 +1463,7 @@ static void saveAs()
     size_t dot = base.find_last_of(L'.');
     if (dot != std::wstring::npos) base = base.substr(0, dot);
     wcsncpy(file, (base + L".png").c_str(), MAX_PATH - 1);
+    file[MAX_PATH - 1] = L'\0';
 
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -1455,19 +1676,27 @@ static void saveLastFolder(const std::wstring& dir)
     WritePrivateProfileStringW(L"Folders", L"LastDir", dir.c_str(), ini.c_str());
 }
 
-// Open-dialog hook: fires on every folder change inside the shell dialog.
-static UINT_PTR CALLBACK openDialogHook(HWND, UINT msg, WPARAM, LPARAM lp)
+static void loadFilePickerSize(int& width, int& height)
 {
-    if (msg == WM_NOTIFY) {
-        LPOFNOTIFYW ofn = (LPOFNOTIFYW)lp;
-        if (ofn && ofn->hdr.code == CDN_FOLDERCHANGE) {
-            wchar_t folder[MAX_PATH]{};
-            if (SendMessageW(ofn->hdr.hwndFrom, CDM_GETFOLDERPATH,
-                             MAX_PATH, (LPARAM)folder) > 0)
-                saveLastFolder(folder);
-        }
-    }
-    return 0;
+    width = 1000;
+    height = 700;
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    int w = GetPrivateProfileIntW(L"Folders", L"PickerWidth", 0, ini.c_str());
+    int h = GetPrivateProfileIntW(L"Folders", L"PickerHeight", 0, ini.c_str());
+    if (w >= 700) width = w;
+    if (h >= 500) height = h;
+}
+
+static void saveFilePickerSize(int width, int height)
+{
+    std::wstring ini = printIniPath();
+    if (ini.empty()) return;
+    wchar_t buf[32];
+    swprintf_s(buf, L"%d", width);
+    WritePrivateProfileStringW(L"Folders", L"PickerWidth", buf, ini.c_str());
+    swprintf_s(buf, L"%d", height);
+    WritePrivateProfileStringW(L"Folders", L"PickerHeight", buf, ini.c_str());
 }
 
 static void loadPrintSettings(PrintDialogState& st)
@@ -1807,6 +2036,22 @@ static LRESULT CALLBACK PrintDialogWndProc(HWND hwnd, UINT msg,
             if (pd.hDevNames) GlobalFree(pd.hDevNames);
             if (pd.hDevMode) GlobalFree(pd.hDevMode);
             if (pd.hDC) DeleteDC(pd.hDC);
+            HWND combo = GetDlgItem(hwnd, 2101);
+            if (combo) {
+                std::wstring defName = getDefaultPrinterName();
+                if (!defName.empty()) {
+                    int count = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0);
+                    for (int i = 0; i < count; ++i) {
+                        wchar_t name[512]{};
+                        if (SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)name) != CB_ERR &&
+                            defName == name) {
+                            SendMessageW(combo, CB_SETCURSEL, i, 0);
+                            st->printer = name;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if (LOWORD(wp) == 2109) {
             HWND combo = GetDlgItem(hwnd, 2101);
@@ -1896,8 +2141,8 @@ static bool showPrintDialog(PrintDialogState& st)
 static void printCurrentImage()
 {
     if (!g_hasImage) {
-        MessageBoxW(g_hMain, L"No image is currently open.",
-                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        showInfoMyStyle(g_hMain, L"Img-Viewer",
+                        L"No image is currently open.", L"");
         return;
     }
 
@@ -2048,8 +2293,9 @@ static void convertTo(const std::wstring& fmt)
 static void showConvertMenu(HWND hwnd, HWND btn)
 {
     if (!g_hasImage) {
-        MessageBoxW(hwnd, Ls(L"no_image", L"Open an SVG file first.").c_str(),
-                    L"Img-Viewer", MB_ICONINFORMATION | MB_OK);
+        showInfoMyStyle(hwnd, L"Img-Viewer",
+                        Ls(L"no_image", L"Open an image file first."),
+                        L"");
         return;
     }
     if (!g_magickOk) {
@@ -2080,33 +2326,57 @@ static void showConvertMenu(HWND hwnd, HWND btn)
 
 static void openDialog()
 {
-    wchar_t file[MAX_PATH] = L"";
     std::wstring initialDir;
     loadLastFolder(initialDir);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_hMain;
-    if (!initialDir.empty())
-        ofn.lpstrInitialDir = initialDir.c_str();
-   ofn.lpstrFilter = L"All Supported Images\0*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp\0"
-                     L"SVG Files\0*.svg;*.svgz\0"
-                     L"PNG Files\0*.png\0"
-                     L"JPEG Files\0*.jpg;*.jpeg\0"
-                     L"BMP Files\0*.bmp\0"
-                     L"GIF Files\0*.gif\0"
-                     L"TIFF Files\0*.tiff;*.tif\0"
-                     L"WebP Files\0*.webp\0"
-                     L"All Files\0*.*\0\0";
+    if (initialDir.empty() && g_hasImage && !g_path.empty())
+        initialDir = folderOf(g_path);
 
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpfnHook = openDialogHook;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
-                OFN_ENABLEHOOK;
-    if (GetOpenFileNameW(&ofn)) {
-        saveLastFolder(folderOf(file));
-        loadFile(file, false);
+    wchar_t selected[MAX_PATH] = {};
+    wchar_t last[MAX_PATH] = {};
+    if (!initialDir.empty()) wcsncpy_s(last, MAX_PATH, initialDir.c_str(), _TRUNCATE);
+    int pickerWidth = 1000;
+    int pickerHeight = 700;
+    loadFilePickerSize(pickerWidth, pickerHeight);
+
+    NSBFilePickerLabels labels = {};
+    NSBFilePickerFillEnglishLabels(&labels);
+    labels.title = Ls(L"picker_title", L"Open");
+    labels.open = Ls(L"picker_open", L"Open");
+    labels.cancel = Ls(L"picker_cancel", L"Cancel");
+    labels.up = Ls(L"picker_up", L"Up");
+    labels.newFolder = Ls(L"picker_new_folder", L"New Folder");
+    labels.refresh = Ls(L"picker_refresh", L"Refresh");
+    labels.fileName = Ls(L"picker_filename", L"File name:");
+    labels.folderColumn = Ls(L"picker_folders", L"Folders");
+    labels.fileColumn = Ls(L"picker_name", L"Name");
+    labels.dateColumn = Ls(L"picker_modified", L"Modified");
+    labels.filterLabel = Ls(L"picker_filter", L"File type:");
+    labels.addressLabel = Ls(L"picker_address", L"Address:");
+
+    NSBFilePickerOptions opts = {};
+    opts.owner = g_hMain;
+    opts.selectFolder = FALSE;
+    opts.initialFolder = initialDir.empty() ? nullptr : initialDir.c_str();
+    opts.lastFolder = last[0] ? last : nullptr;
+    opts.selectedPath = selected;
+    opts.selectedPathCch = MAX_PATH;
+    opts.lastFolderOut = last;
+    opts.lastFolderOutCch = MAX_PATH;
+    opts.lastWidth = pickerWidth;
+    opts.lastHeight = pickerHeight;
+    opts.lastWidthOut = &pickerWidth;
+    opts.lastHeightOut = &pickerHeight;
+    opts.filter = L"All Supported Images (*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp)";
+    opts.labels = labels;
+
+    if (!NSBFilePickerOpen(&opts)) {
+        saveFilePickerSize(pickerWidth, pickerHeight);
+        return;
     }
+
+    if (last[0]) saveLastFolder(last);
+    saveFilePickerSize(pickerWidth, pickerHeight);
+    if (selected[0]) loadFile(selected, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2182,27 +2452,6 @@ static void onPaint(HWND hwnd)
             g.SetPixelOffsetMode(PixelOffsetModeHalf);
             RectF dst((REAL)g_offX, (REAL)g_offY, (REAL)w, (REAL)h);
             g.DrawImage(g_bmp, dst);
-            if (g_dirFiles.size() > 1) {
-                FontFamily arrowFamily(L"Segoe UI Symbol");
-                Font arrowFont(&arrowFamily, (REAL)S(32),
-                               FontStyleRegular, UnitPixel);
-                SolidBrush arrowBrush(Color(255, 20, 20, 20));
-                StringFormat arrowFormat;
-                arrowFormat.SetAlignment(StringAlignmentCenter);
-                arrowFormat.SetLineAlignment(StringAlignmentCenter);
-                int d = S(44);
-                int cy = (g_view.top + g_view.bottom) / 2;
-                RectF leftBox((REAL)(g_view.left + S(12)),
-                              (REAL)(cy - d / 2),
-                              (REAL)d, (REAL)d);
-                RectF rightBox((REAL)(g_view.right - d - S(12)),
-                               (REAL)(cy - d / 2),
-                               (REAL)d, (REAL)d);
-                g.DrawString(L"\u25C1", -1, &arrowFont, leftBox,
-                             &arrowFormat, &arrowBrush);
-                g.DrawString(L"\u25B7", -1, &arrowFont, rightBox,
-                             &arrowFormat, &arrowBrush);
-            }
         } else if (g_rendering) {
             drawSpinner(g);
         } else {
@@ -2215,7 +2464,7 @@ static void onPaint(HWND hwnd)
             RectF box((REAL)g_view.left, (REAL)g_view.top,
                       (REAL)(g_view.right - g_view.left),
                       (REAL)(g_view.bottom - g_view.top));
-            g.DrawString(Ls(L"prompt", L"Open or drop an SVG file here.").c_str(),
+            g.DrawString(Ls(L"prompt", L"Open or drop an image file here.").c_str(),
                          -1, &font, box, &sf, &br);
         }
 
@@ -2241,7 +2490,7 @@ static void layout(HWND hwnd)
     int btnH = measureButtonHeight();
     int comboH = S(28);
     int right = rc.right - pad;
-    int comboW = g_rotateCombo ? S(140) : 0;
+    int comboW = g_rotateCombo ? S(180) : 0;
     int buttonRight = right;
     if (g_rotateCombo) buttonRight = right - comboW - gap;
     int x = pad, y = pad;
@@ -2551,6 +2800,7 @@ static void onCommand(HWND hwnd, int id)
 {
     switch (id) {
     case IDC_OPEN:    openDialog(); break;
+    case IDC_ABOUT:   showAboutDialog(hwnd); break;
     case IDC_PREVIOUS:
         previousImage();
         break;
@@ -2595,7 +2845,6 @@ static void onCommand(HWND hwnd, int id)
         }
         break;
     case IDM_ABOUT:   showAboutDialog(hwnd); break;
-    case IDC_ABOUT:   showAboutDialog(hwnd); break;
     case IDC_EXIT:    DestroyWindow(hwnd); break;
     }
 }

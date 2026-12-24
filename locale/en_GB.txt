@@ -4,7 +4,22 @@
 lang_name=English (United Kingdom)
 app_title=Img-Viewer — %s
 
-prompt=Open or drop an SVG file here.
+prompt=Open or drop an image file here.
+
+# Custom file picker
+picker_title=Open
+picker_open=Open
+picker_cancel=Cancel
+picker_select_folder=Select Folder
+picker_up=Up
+picker_new_folder=New Folder
+picker_refresh=Refresh
+picker_filename=File name:
+picker_folders=Folders
+picker_name=Name
+picker_modified=Modified
+picker_filter=File type:
+picker_address=Address:
 
 # Toolbar buttons
 btn_open=Open
@@ -25,7 +40,7 @@ btn_delete=Delete
 btn_exit=Exit
 
 # Toolbar tooltips
-tip_open=Open an SVG file (Ctrl+O)
+tip_open=Open an image file (Ctrl+O)
 tip_reload=Reload the current file from disk (F5)
 tip_zoomout=Zoom out (Ctrl+-, mouse wheel)
 tip_zoomin=Zoom in (Ctrl++, mouse wheel)
@@ -80,5 +95,5 @@ save_ok=Saved:
 save_fail=Conversion failed.
 convert_ok=Converted to 
 convert_fail=Could not convert to 
-no_image=Open an SVG file first.
+no_image=Open an image file first.
 rotate_fail=Rotation failed.
