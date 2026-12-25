@@ -328,7 +328,6 @@ void ShowMultilingualTooltip(const std::vector<TooltipEntry>& entries, int x, in
             SIZE sz = {0};
             GetTextExtentPoint32W(hdc, s.c_str(), (int)s.size(), &sz);
             tooltipWidth  = sz.cx + S(32);  // 16px each side
-            if (tooltipWidth < S(80)) tooltipWidth = S(80);
             tooltipHeight = lineHeight + S(20);
         }
 
