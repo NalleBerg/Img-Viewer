@@ -17,6 +17,7 @@ picker_refresh=Refresh
 picker_filename=File name:
 picker_folders=Folders
 picker_name=Name
+picker_size=Size
 picker_modified=Modified
 picker_filter=File type:
 picker_address=Address:

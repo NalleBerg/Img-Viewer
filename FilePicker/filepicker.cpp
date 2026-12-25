@@ -1,10 +1,13 @@
 #include "../MyStyle/API/filepicker_api.h"
+#include "../MyStyle/my_scrollbar_vscroll.h"
+#include "../tooltip/tooltip.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <cwchar>
 #include <cwctype>
 
@@ -37,6 +40,7 @@ struct ResolvedLabels {
     std::wstring fileName;
     std::wstring folderColumn;
     std::wstring fileColumn;
+    std::wstring sizeColumn;
     std::wstring dateColumn;
     std::wstring filterLabel;
     std::wstring addressLabel;
@@ -70,7 +74,8 @@ struct PickerState {
     HIMAGELIST hSystemImageList = nullptr;
     int iFolderClosed = -1;
     int iFolderOpen = -1;
-    HWND hToolTip = nullptr;
+    HMSB hFolderScroll = nullptr;
+    HMSB hFileScroll = nullptr;
     int lastWidth = 0;
     int lastHeight = 0;
 };
@@ -168,15 +173,18 @@ bool FileMatches(const std::wstring& name, const std::wstring& specs) {
     return false;
 }
 
-int AddItem(HWND lv, const std::wstring& name, const std::wstring& date,
-            bool twoCols, int imageIndex) {
+int AddItem(HWND lv, const std::wstring& name, const std::wstring& size,
+            const std::wstring& date, int columnCount, int imageIndex) {
     LVITEMW it = {};
     it.mask = LVIF_TEXT | LVIF_IMAGE;
     it.iImage = imageIndex;
     it.iItem = ListView_GetItemCount(lv);
     it.pszText = const_cast<LPWSTR>(name.c_str());
     int idx = ListView_InsertItem(lv, &it);
-    if (twoCols && idx >= 0) ListView_SetItemText(lv, idx, 1, const_cast<LPWSTR>(date.c_str()));
+    if (columnCount >= 2 && idx >= 0)
+        ListView_SetItemText(lv, idx, 1, const_cast<LPWSTR>(size.c_str()));
+    if (columnCount >= 3 && idx >= 0)
+        ListView_SetItemText(lv, idx, 2, const_cast<LPWSTR>(date.c_str()));
     return idx;
 }
 
@@ -204,6 +212,8 @@ void ResolveLabels(PickerState* st) {
     st->lab.fileName = Pick(l.fileName, L"File name:");
     st->lab.folderColumn = Pick(l.folderColumn, L"Folders");
     st->lab.fileColumn = Pick(l.fileColumn, L"Name");
+    st->lab.sizeColumn = Pick(l.sizeColumn, L"Size");
+    st->lab.sizeColumn = Pick(l.sizeColumn, L"Size");
     st->lab.dateColumn = Pick(l.dateColumn, L"Modified");
     st->lab.filterLabel = Pick(l.filterLabel, L"File type:");
     st->lab.addressLabel = Pick(l.addressLabel, L"Address:");
@@ -246,7 +256,7 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
     ListView_DeleteAllItems(st->hFolderList);
     ListView_DeleteAllItems(st->hFileList);
 
-    struct Entry { std::wstring name; std::wstring date; };
+    struct Entry { std::wstring name; std::wstring date; std::wstring size; };
     std::vector<Entry> folders;
     std::vector<Entry> files;
 
@@ -259,9 +269,19 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
             if (name == L"." || name == L"..") continue;
             std::wstring date = FormatDate(fd.ftLastWriteTime);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                folders.push_back({ name, date });
+                folders.push_back({ name, date, L"" });
             } else if (!st->opt->selectFolder && FileMatches(name, st->filterSpec)) {
-                files.push_back({ name, date });
+                ULONGLONG size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                std::wstring sizeText;
+                if (size < 1024)
+                    sizeText = std::to_wstring(size) + L" B";
+                else if (size < 1024ULL * 1024ULL)
+                    sizeText = std::to_wstring(size / 1024) + L" KB";
+                else if (size < 1024ULL * 1024ULL * 1024ULL)
+                    sizeText = std::to_wstring(size / (1024ULL * 1024ULL)) + L" MB";
+                else
+                    sizeText = std::to_wstring(size / (1024ULL * 1024ULL * 1024ULL)) + L" GB";
+                files.push_back({ name, date, sizeText });
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
@@ -273,15 +293,20 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
     std::sort(folders.begin(), folders.end(), cmp);
     std::sort(files.begin(), files.end(), cmp);
 
+    std::wstring parent = ParentPath(dir);
+    if (!parent.empty() && _wcsicmp(parent.c_str(), dir.c_str()) != 0)
+        AddItem(st->hFolderList, L"..", L"", L"", 1, st->iFolderClosed);
     for (const Entry& e : folders)
-        AddItem(st->hFolderList, e.name, e.date, false, st->iFolderClosed);
+        AddItem(st->hFolderList, e.name, L"", L"", 1, st->iFolderClosed);
     for (const Entry& e : files) {
         std::wstring full = JoinPath(dir, e.name);
         SHFILEINFOW sfi = {};
         SHGetFileInfoW(full.c_str(), 0, &sfi, sizeof(sfi),
                        SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
-        AddItem(st->hFileList, e.name, e.date, true, sfi.iIcon);
+        AddItem(st->hFileList, e.name, e.size, e.date, 3, sfi.iIcon);
     }
+    if (st->hFolderScroll) msb_sync(st->hFolderScroll);
+    if (st->hFileScroll) msb_sync(st->hFileScroll);
 
     st->loading = false;
     InvalidateRect(st->hwnd, nullptr, TRUE);
@@ -290,6 +315,7 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
 
 LRESULT CALLBACK PickerButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR);
+
 
 void CreateControls(PickerState* st) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -316,7 +342,9 @@ void CreateControls(PickerState* st) {
     st->hFolderList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FOLDER_LIST, inst, nullptr);
-    ListView_SetExtendedListViewStyle(st->hFolderList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetExtendedListViewStyle(st->hFolderList,
+        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(st->hFolderList, WM_SETFONT, (WPARAM)st->hFont, TRUE);
     SHFILEINFOW sfiList = {};
     st->hSystemImageList = (HIMAGELIST)SHGetFileInfoW(L"C:\\",
         FILE_ATTRIBUTE_DIRECTORY, &sfiList, sizeof(sfiList),
@@ -342,14 +370,19 @@ void CreateControls(PickerState* st) {
     col.pszText = const_cast<LPWSTR>(st->lab.fileColumn.c_str());
     col.cx = 260;
     ListView_InsertColumn(st->hFileList, 0, &col);
-    col.pszText = const_cast<LPWSTR>(st->lab.dateColumn.c_str());
-    col.cx = 150;
+    col.pszText = const_cast<LPWSTR>(st->lab.sizeColumn.c_str());
+    col.cx = 90;
     ListView_InsertColumn(st->hFileList, 1, &col);
+    col.pszText = const_cast<LPWSTR>(st->lab.dateColumn.c_str());
+    col.cx = 140;
+    ListView_InsertColumn(st->hFileList, 2, &col);
 
     if (st->hSystemImageList) {
         ListView_SetImageList(st->hFolderList, st->hSystemImageList, LVSIL_SMALL);
         ListView_SetImageList(st->hFileList, st->hSystemImageList, LVSIL_SMALL);
     }
+    st->hFolderScroll = msb_attach(st->hFolderList, MSB_VERTICAL | MSB_NOHIDE);
+    st->hFileScroll = msb_attach(st->hFileList, MSB_VERTICAL | MSB_NOHIDE);
 
     st->hFileNameLabel = CreateWindowExW(0, L"STATIC", st->lab.fileName.c_str(),
         WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILE_NAME_LABEL, inst, nullptr);
@@ -364,28 +397,18 @@ void CreateControls(PickerState* st) {
     st->hCancel = CreateWindowExW(0, L"BUTTON", st->lab.cancel.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_CANCEL, inst, nullptr);
 
-    st->hToolTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
-        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-        0, 0, 0, 0, st->hwnd, nullptr, inst, nullptr);
     auto addIconButtonTip = [&](HWND button, int shellIconIndex,
                                 const std::wstring& text) {
         if (!button) return;
         SetWindowTextW(button, L"");
         HICON icon = nullptr;
         if (PrivateExtractIconsW(L"shell32.dll", shellIconIndex,
-                                 40, 40, &icon, nullptr, 1, 0) <= 0 || !icon) {
+                                 36, 36, &icon, nullptr, 1, 0) <= 0 || !icon) {
             icon = nullptr;
         }
         if (icon) SetPropW(button, L"PickerShellIcon", icon);
-        if (st->hToolTip) {
-            TTTOOLINFOW ti = {};
-            ti.cbSize = sizeof(ti);
-            ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
-            ti.hwnd = st->hwnd;
-            ti.uId = (UINT_PTR)button;
-            ti.lpszText = const_cast<wchar_t*>(text.c_str());
-            SendMessageW(st->hToolTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-        }
+        std::wstring* tipText = new std::wstring(text);
+        SetPropW(button, L"PickerCustomTipText", (HANDLE)tipText);
     };
     addIconButtonTip(st->hUp, 146, st->lab.up);
     addIconButtonTip(st->hNew, 296, st->lab.newFolder);
@@ -400,7 +423,7 @@ void CreateControls(PickerState* st) {
     SendMessageW(st->hRefresh, WM_SETFONT, (WPARAM)st->hFont, TRUE);
 
     for (HWND button : { st->hUp, st->hNew, st->hRefresh, st->hOpen, st->hCancel })
-        if (button) SetWindowSubclass(button, PickerButtonSubclass, 1, 0);
+        if (button) SetWindowSubclass(button, PickerButtonSubclass, 1, (DWORD_PTR)st);
 
     SetWindowSubclass(st->hAddress, AddressSubclassProc, 1, (DWORD_PTR)st);
     SetWindowSubclass(st->hFileName, FileNameSubclassProc, 2, (DWORD_PTR)st);
@@ -436,7 +459,7 @@ void DrawOwnerButton(LPDRAWITEMSTRUCT dis, PickerState* st) {
     if (dis->CtlID == IDC_UP || dis->CtlID == IDC_NEW || dis->CtlID == IDC_REFRESH) {
         HICON icon = (HICON)GetPropW(dis->hwndItem, L"PickerShellIcon");
         if (icon) {
-            int size = 40;
+            int size = 36;
             int x = rc.left + (rc.right - rc.left - size) / 2;
             int y = rc.top + (rc.bottom - rc.top - size) / 2;
             DrawIconEx(dis->hDC, x, y, icon, size, size, 0, nullptr, DI_NORMAL);
@@ -451,7 +474,8 @@ void DrawOwnerButton(LPDRAWITEMSTRUCT dis, PickerState* st) {
 }
 
 LRESULT CALLBACK PickerButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                      UINT_PTR id, DWORD_PTR) {
+                                      UINT_PTR id, DWORD_PTR ref) {
+    PickerState* st = (PickerState*)ref;
     switch (msg) {
         case WM_MOUSEMOVE:
             if (!GetPropW(hwnd, L"PickerButtonHot")) {
@@ -460,13 +484,30 @@ LRESULT CALLBACK PickerButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 TrackMouseEvent(&tme);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            if (st) {
+                std::wstring* tipText = (std::wstring*)GetPropW(hwnd, L"PickerCustomTipText");
+                if (tipText) {
+                    POINT pt = {};
+                    GetCursorPos(&pt);
+                    RECT rc = {};
+                    GetWindowRect(hwnd, &rc);
+                    std::vector<TooltipEntry> entries = { { L"", *tipText } };
+                    ShowMultilingualTooltip(entries, pt.x, pt.y, st->hwnd, rc.top);
+                }
+            }
             break;
         case WM_MOUSELEAVE:
             RemovePropW(hwnd, L"PickerButtonHot");
+            HideTooltip();
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case WM_NCDESTROY:
             RemovePropW(hwnd, L"PickerButtonHot");
+            if (std::wstring* tipText =
+                    (std::wstring*)GetPropW(hwnd, L"PickerCustomTipText")) {
+                delete tipText;
+                RemovePropW(hwnd, L"PickerCustomTipText");
+            }
             RemoveWindowSubclass(hwnd, PickerButtonSubclass, id);
             break;
     }
@@ -495,9 +536,9 @@ void LayoutPicker(PickerState* st) {
     int toolbarH = btnH + 16;
     int bottomH = 112;
     int x = margin;
-    int upW = 34;
-    int newW = 34;
-    int refreshW = 34;
+    int upW = 44;
+    int newW = 44;
+    int refreshW = 44;
     int totalToolbarW = upW + newW + refreshW + gap * 2;
     int addrY = 8;
     int addrH = 30;
@@ -521,7 +562,7 @@ void LayoutPicker(PickerState* st) {
     int bottomTop = H - bottomH - margin;
     int midH = bottomTop - midTop;
     if (midH < 80) midH = 80;
-    int leftW = W * 30 / 100;
+    int leftW = W * 25 / 100;
     if (leftW < 180) leftW = 180;
     if (leftW > W - 300) leftW = W - 300;
     if (leftW < 120) leftW = 120;
@@ -569,10 +610,13 @@ void LayoutPicker(PickerState* st) {
 
     ListView_SetColumnWidth(st->hFolderList, 0, leftW - 24);
     if (!st->opt->selectFolder) {
-        int nameW = rightW - 170;
-        if (nameW < 100) nameW = 100;
+        int sizeW = 90;
+        int dateW = 150;
+        int nameW = rightW - sizeW - dateW - 30;
+        if (nameW < 180) nameW = 180;
         ListView_SetColumnWidth(st->hFileList, 0, nameW);
-        ListView_SetColumnWidth(st->hFileList, 1, 150);
+        ListView_SetColumnWidth(st->hFileList, 1, sizeW);
+        ListView_SetColumnWidth(st->hFileList, 2, dateW);
     }
 }
 
@@ -715,7 +759,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int sel = ListView_GetNextItem(st->hFolderList, -1, LVNI_SELECTED);
             if (sel >= 0) {
                 std::wstring name = ListViewText(st->hFolderList, sel, 0);
-                LoadDirectory(st, JoinPath(st->currentDir, name));
+                if (name == L"..")
+                    LoadDirectory(st, ParentPath(st->currentDir));
+                else
+                    LoadDirectory(st, JoinPath(st->currentDir, name));
             }
             return 0;
         }
@@ -750,6 +797,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st) Finish(st, false);
         return 0;
     case WM_DESTROY:
+        if (st) {
+            if (st->hFolderScroll) msb_detach(st->hFolderScroll);
+            if (st->hFileScroll) msb_detach(st->hFileScroll);
+        }
         for (HWND button : { st ? st->hUp : nullptr,
                              st ? st->hNew : nullptr,
                              st ? st->hRefresh : nullptr }) {
@@ -778,6 +829,7 @@ void NSBFilePickerFillEnglishLabels(NSBFilePickerLabels* labels) {
     labels->fileName = L"File name:";
     labels->folderColumn = L"Folders";
     labels->fileColumn = L"Name";
+    labels->sizeColumn = L"Size";
     labels->dateColumn = L"Modified";
     labels->filterLabel = L"File type:";
     labels->addressLabel = L"Address:";
@@ -832,10 +884,10 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
     if (!dpi) dpi = 96;
     int W = opt->lastWidth > 0
         ? MulDiv(opt->lastWidth, dpi, 96)
-        : MulDiv(1000, dpi, 96);
+        : MulDiv(810, dpi, 96);
     int H = opt->lastHeight > 0
         ? MulDiv(opt->lastHeight, dpi, 96)
-        : MulDiv(490, dpi, 96);
+        : MulDiv(407, dpi, 96);
     RECT pr = {};
     HMONITOR monitor = owner
         ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)

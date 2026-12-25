@@ -31,6 +31,8 @@
 #include <shobjidl.h>
 #include <gdiplus.h>
 #include "MyStyle/API/filepicker_api.h"
+#include "dpi.h"
+#include "tooltip/tooltip.h"
 
 #include <string>
 #include <vector>
@@ -111,8 +113,6 @@ static bool         g_magickOk = false;
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
-static int S(int v) { return (int)MulDiv(v, (int)g_dpi, 96); }
-
 static std::wstring Ls(const wchar_t* key, const wchar_t* fallback)
 {
     auto it = g_loc.find(key);
@@ -1678,8 +1678,8 @@ static void saveLastFolder(const std::wstring& dir)
 
 static void loadFilePickerSize(int& width, int& height)
 {
-    width = 1000;
-    height = 700;
+    width = 810;
+    height = 407;
     std::wstring ini = printIniPath();
     if (ini.empty()) return;
     int w = GetPrivateProfileIntW(L"Folders", L"PickerWidth", 0, ini.c_str());
@@ -3168,6 +3168,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow)
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
+    HDC dcDpi = GetDC(nullptr);
+    g_dpi = dcDpi ? (UINT)GetDeviceCaps(dcDpi, LOGPIXELSX) : 96;
+    if (!g_dpi) g_dpi = 96;
+    if (dcDpi) ReleaseDC(nullptr, dcDpi);
+    g_dpiScale = g_dpi / 96.0f;
+    InitTooltipSystem(hInst);
 
     GdiplusStartupInput gi;
     GdiplusStartup(&g_gdiplusToken, &gi, nullptr);
@@ -3232,6 +3238,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow)
         DeleteObject(g_fontMenu);
         g_fontMenu = nullptr;
     }
+    CleanupTooltipSystem();
     GdiplusShutdown(g_gdiplusToken);
     return (int)msg.wParam;
 }
