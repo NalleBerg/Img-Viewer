@@ -876,14 +876,25 @@ void LayoutPicker(PickerState* st) {
         previewW = availableW - leftW - rightW;
     }
     if (previewW < 140) previewW = 140;
-    MoveWindow(st->hFolderList, margin, midTop, leftW, midH, TRUE);
-    int rightX = margin + leftW + 8;
-    MoveWindow(st->hFileList, rightX, midTop, rightW, midH, TRUE);
-    int previewX = rightX + rightW + 8;
-    int previewH = midH * 50 / 100;
-    MoveWindow(st->hPreview, previewX, midTop, previewW, previewH - 2, TRUE);
-    MoveWindow(st->hPreviewMeta, previewX, midTop + previewH,
-               previewW, midH - previewH, TRUE);
+    if (st->opt->selectFolder) {
+        MoveWindow(st->hFolderList, margin, midTop,
+                   W - 2 * margin, midH, TRUE);
+        ShowWindow(st->hFileList, SW_HIDE);
+        ShowWindow(st->hPreview, SW_HIDE);
+        ShowWindow(st->hPreviewMeta, SW_HIDE);
+    } else {
+        MoveWindow(st->hFolderList, margin, midTop, leftW, midH, TRUE);
+        int rightX = margin + leftW + 8;
+        MoveWindow(st->hFileList, rightX, midTop, rightW, midH, TRUE);
+        int previewX = rightX + rightW + 8;
+        int previewH = midH * 50 / 100;
+        MoveWindow(st->hPreview, previewX, midTop, previewW, previewH - 2, TRUE);
+        MoveWindow(st->hPreviewMeta, previewX, midTop + previewH,
+                   previewW, midH - previewH, TRUE);
+        ShowWindow(st->hFileList, SW_SHOW);
+        ShowWindow(st->hPreview, SW_SHOW);
+        ShowWindow(st->hPreviewMeta, SW_SHOW);
+    }
 
     int by = H - bottomH + 12;
     if (st->opt->selectFolder) {
@@ -933,10 +944,15 @@ void LayoutPicker(PickerState* st) {
     int openW = MeasureOwnerButton(st, st->opt->selectFolder
         ? st->lab.selectFolder : st->lab.open);
     int cancelW = MeasureOwnerButton(st, st->lab.cancel);
-    int comboTop = by + 54;
-    int comboBottom = comboTop + 48;
-    int bottomMargin = 18;
-    int actionY = comboBottom + ((H - bottomMargin - comboBottom - btnH) / 2);
+    int actionY;
+    if (st->opt->selectFolder) {
+        actionY = H - bottomH + (bottomH - btnH) / 2;
+    } else {
+        int comboTop = by + 54;
+        int comboBottom = comboTop + 48;
+        int bottomMargin = 18;
+        actionY = comboBottom + ((H - bottomMargin - comboBottom - btnH) / 2);
+    }
     int totalActionW = openW + gap + cancelW;
     int actionCenterX = (W - totalActionW) / 2;
     int cancelX = actionCenterX + openW + gap;
@@ -966,6 +982,7 @@ void Finish(PickerState* st, bool accepted) {
 
 void Accept(PickerState* st) {
     if (st->opt->selectFolder) {
+        if (!DirectoryExists(st->currentDir)) return;
         Finish(st, true);
         return;
     }
@@ -1354,9 +1371,13 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
     UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
     if (dc) ReleaseDC(nullptr, dc);
     if (!dpi) dpi = 96;
-    int W = opt->lastWidth > 0
-        ? MulDiv(opt->lastWidth, dpi, 96)
-        : MulDiv(1350, dpi, 96);
+    int restoredWidth = opt->lastWidth;
+    int defaultWidth = opt->selectFolder ? 450 : 1350;
+    int W = opt->selectFolder
+        ? MulDiv(defaultWidth, dpi, 96)
+        : (restoredWidth > 0
+            ? MulDiv(restoredWidth, dpi, 96)
+            : MulDiv(defaultWidth, dpi, 96));
     int H = opt->lastHeight > 0
         ? MulDiv(opt->lastHeight, dpi, 96)
         : MulDiv(590, dpi, 96);

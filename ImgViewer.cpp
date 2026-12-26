@@ -1681,7 +1681,7 @@ static void saveLastFolder(const std::wstring& dir)
 
 static void loadFilePickerSize(int& width, int& height)
 {
-    width = 1350;
+    width = 675;
     height = 590;
     std::wstring ini = printIniPath();
     if (ini.empty()) return;
