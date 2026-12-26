@@ -8,6 +8,10 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
+#include <gdiplus.h>
+#include "../nanosvg.h"
+#include "../nanosvgrast.h"
+#include <cmath>
 #include <cwchar>
 #include <cwctype>
 
@@ -25,6 +29,9 @@ const int IDC_FILE_NAME = 2008;
 const int IDC_FILTER_LABEL = 2009;
 const int IDC_OPEN = 2010;
 const int IDC_CANCEL = 2011;
+const int IDC_FILTER = 2012;
+const int IDC_PREVIEW = 2013;
+const int IDC_PREVIEW_META = 2014;
 
 const COLORREF kBg = RGB(245, 246, 248);
 const COLORREF kText = RGB(35, 35, 35);
@@ -55,6 +62,9 @@ struct PickerState {
     HWND hFileNameLabel;
     HWND hFileName;
     HWND hFilterLabel;
+    HWND hFilterCombo;
+    HWND hPreview;
+    HWND hPreviewMeta;
     HWND hUp;
     HWND hNew;
     HWND hRefresh;
@@ -68,6 +78,7 @@ struct PickerState {
     std::wstring initialDir;
     std::wstring filterSpec;
     std::wstring filterText;
+    std::vector<NSBFilePickerFilter> filters;
     bool loading;
     bool done;
     bool accepted;
@@ -78,6 +89,16 @@ struct PickerState {
     HMSB hFileScroll = nullptr;
     int lastWidth = 0;
     int lastHeight = 0;
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::Bitmap* previewBitmap = nullptr;
+    double previewScale = 1.0;
+    int previewPanX = 0;
+    int previewPanY = 0;
+    bool previewDragging = false;
+    POINT previewDragStart = {};
+    std::wstring previewName;
+    std::wstring previewSize;
+    std::wstring previewDate;
 };
 
 std::wstring Pick(const std::wstring& s, const wchar_t* fallback) {
@@ -157,6 +178,12 @@ std::wstring ExtractFilterSpec(const wchar_t* filter) {
     return f;
 }
 
+std::wstring NormalizeFilterPatterns(const std::wstring& patterns) {
+    std::wstring result = patterns;
+    if (result.empty()) return L"*.*";
+    return result;
+}
+
 bool FileMatches(const std::wstring& name, const std::wstring& specs) {
     if (specs.empty()) return true;
     size_t start = 0;
@@ -220,6 +247,10 @@ void ResolveLabels(PickerState* st) {
 }
 
 void Finish(PickerState* st, bool accepted);
+void Accept(PickerState* st);
+
+void ClearPreview(PickerState* st);
+void LoadPreview(PickerState* st, const std::wstring& name);
 
 LRESULT CALLBACK AddressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
     PickerState* st = (PickerState*)ref;
@@ -241,7 +272,7 @@ LRESULT CALLBACK AddressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, 
 LRESULT CALLBACK FileNameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
     PickerState* st = (PickerState*)ref;
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
-        Finish(st, true);
+        Accept(st);
         return 0;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
@@ -252,6 +283,8 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
     if (!DirectoryExists(dir)) return false;
     st->currentDir = dir;
     SetWindowTextW(st->hAddress, dir.c_str());
+    SendMessageW(st->hAddress, EM_SETSEL, 0, 0);
+    SendMessageW(st->hAddress, EM_SCROLLCARET, 0, 0);
     st->loading = true;
     ListView_DeleteAllItems(st->hFolderList);
     ListView_DeleteAllItems(st->hFileList);
@@ -305,6 +338,19 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
                        SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
         AddItem(st->hFileList, e.name, e.size, e.date, 3, sfi.iIcon);
     }
+    if (!files.empty()) {
+        int firstFile = 0;
+        ListView_SetItemState(st->hFileList, firstFile, LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        SetWindowTextW(st->hFileName, files[0].name.c_str());
+        st->previewName = files[0].name;
+        st->previewSize = files[0].size;
+        st->previewDate = files[0].date;
+        LoadPreview(st, files[0].name);
+    } else {
+        SetWindowTextW(st->hFileName, L"");
+        ClearPreview(st);
+    }
     if (st->hFolderScroll) msb_sync(st->hFolderScroll);
     if (st->hFileScroll) msb_sync(st->hFileScroll);
 
@@ -315,6 +361,86 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
 
 LRESULT CALLBACK PickerButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR);
+
+LRESULT CALLBACK PreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR ref);
+
+void ClearPreview(PickerState* st) {
+    if (st->previewBitmap) {
+        delete st->previewBitmap;
+        st->previewBitmap = nullptr;
+    }
+    st->previewScale = 1.0;
+    st->previewPanX = 0;
+    st->previewPanY = 0;
+    st->previewName.clear();
+    st->previewSize.clear();
+    st->previewDate.clear();
+    if (st->hPreview) InvalidateRect(st->hPreview, nullptr, TRUE);
+}
+
+void LoadPreview(PickerState* st, const std::wstring& name) {
+    ClearPreview(st);
+    if (name.empty()) return;
+    std::wstring path = JoinPath(st->currentDir, name);
+    std::wstring ext = path;
+    size_t dot = ext.find_last_of(L'.');
+    if (dot != std::wstring::npos) ext = ext.substr(dot + 1);
+    for (wchar_t& c : ext) c = (wchar_t)towlower(c);
+
+    if (ext == L"svg" || ext == L"svgz") {
+        int utfLen = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (utfLen > 1) {
+            std::string narrow(utfLen, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, &narrow[0], utfLen, nullptr, nullptr);
+            NSVGimage* image = nsvgParseFromFile(narrow.c_str(), "px", 96.0f);
+            if (image) {
+                NSVGrasterizer* rasterizer = nsvgCreateRasterizer();
+                if (rasterizer) {
+                    int iw = (int)(image->width + 0.5f);
+                    int ih = (int)(image->height + 0.5f);
+                    if (iw < 1) iw = 1;
+                    if (ih < 1) ih = 1;
+                    if (iw > 4096) { ih = (int)(ih * 4096.0f / iw); iw = 4096; }
+                    if (ih > 4096) { iw = (int)(iw * 4096.0f / ih); ih = 4096; }
+                    std::vector<unsigned char> pixels((size_t)iw * ih * 4, 0);
+                    nsvgRasterize(rasterizer, image, 0, 0, 1.0f,
+                                  pixels.data(), iw, ih, iw * 4);
+                    st->previewBitmap = new Gdiplus::Bitmap(iw, ih, PixelFormat32bppARGB);
+                    Gdiplus::Rect rect(0, 0, iw, ih);
+                    Gdiplus::BitmapData data = {};
+                    if (st->previewBitmap->LockBits(&rect, Gdiplus::ImageLockModeWrite,
+                                                    PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                        for (int y = 0; y < ih; ++y) {
+                            unsigned char* dst = (unsigned char*)data.Scan0 + y * data.Stride;
+                            const unsigned char* src = pixels.data() + (size_t)y * iw * 4;
+                            for (int x = 0; x < iw; ++x) {
+                                unsigned char r = src[x * 4 + 0];
+                                unsigned char g = src[x * 4 + 1];
+                                unsigned char b = src[x * 4 + 2];
+                                unsigned char a = src[x * 4 + 3];
+                                dst[x * 4 + 0] = b;
+                                dst[x * 4 + 1] = g;
+                                dst[x * 4 + 2] = r;
+                                dst[x * 4 + 3] = a;
+                            }
+                        }
+                        st->previewBitmap->UnlockBits(&data);
+                    }
+                    nsvgDeleteRasterizer(rasterizer);
+                }
+                nsvgDelete(image);
+            }
+        }
+    } else {
+        st->previewBitmap = Gdiplus::Bitmap::FromFile(path.c_str());
+        if (st->previewBitmap && st->previewBitmap->GetLastStatus() != Gdiplus::Ok) {
+            delete st->previewBitmap;
+            st->previewBitmap = nullptr;
+        }
+    }
+    if (st->hPreview) InvalidateRect(st->hPreview, nullptr, TRUE);
+}
 
 
 void CreateControls(PickerState* st) {
@@ -336,7 +462,7 @@ void CreateControls(PickerState* st) {
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_NEW, inst, nullptr);
     st->hRefresh = CreateWindowExW(0, L"BUTTON", st->lab.refresh.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_REFRESH, inst, nullptr);
-    st->hAddress = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+    st->hAddress = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_ADDRESS, inst, nullptr);
 
     st->hFolderList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -377,6 +503,13 @@ void CreateControls(PickerState* st) {
     col.cx = 140;
     ListView_InsertColumn(st->hFileList, 2, &col);
 
+    st->hPreview = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_PREVIEW, inst, nullptr);
+    st->hPreviewMeta = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+        0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_PREVIEW_META, inst, nullptr);
+
     if (st->hSystemImageList) {
         ListView_SetImageList(st->hFolderList, st->hSystemImageList, LVSIL_SMALL);
         ListView_SetImageList(st->hFileList, st->hSystemImageList, LVSIL_SMALL);
@@ -388,8 +521,30 @@ void CreateControls(PickerState* st) {
         WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILE_NAME_LABEL, inst, nullptr);
     st->hFileName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILE_NAME, inst, nullptr);
-    st->hFilterLabel = CreateWindowExW(0, L"STATIC", st->filterText.c_str(),
+    SendMessageW(st->hFileName, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(6, 6));
+    st->hFilterLabel = CreateWindowExW(0, L"STATIC", st->lab.filterLabel.c_str(),
         WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILTER_LABEL, inst, nullptr);
+    st->hFilterCombo = CreateWindowExW(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL,
+        0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILTER, inst, nullptr);
+    st->filters.clear();
+    if (st->opt->filters && st->opt->filterCount > 0) {
+        for (DWORD i = 0; i < st->opt->filterCount; ++i)
+            st->filters.push_back(st->opt->filters[i]);
+    } else if (st->opt->filter && *st->opt->filter) {
+        st->filters.push_back({
+            st->opt->filter,
+            ExtractFilterSpec(st->opt->filter)
+        });
+    } else {
+        st->filters.push_back({ L"All Files", L"*.*" });
+    }
+    for (const NSBFilePickerFilter& filter : st->filters)
+        SendMessageW(st->hFilterCombo, CB_ADDSTRING, 0,
+                     (LPARAM)filter.label.c_str());
+    SendMessageW(st->hFilterCombo, CB_SETCURSEL, 0, 0);
+    st->filterSpec = NormalizeFilterPatterns(st->filters[0].patterns);
 
     const wchar_t* openText = st->opt->selectFolder ? st->lab.selectFolder.c_str() : st->lab.open.c_str();
     st->hOpen = CreateWindowExW(0, L"BUTTON", openText, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -414,7 +569,8 @@ void CreateControls(PickerState* st) {
     addIconButtonTip(st->hNew, 296, st->lab.newFolder);
     addIconButtonTip(st->hRefresh, 238, st->lab.refresh);
 
-    HWND controls[] = { st->hAddress, st->hFolderList, st->hFileList, st->hFileName, st->hFileNameLabel, st->hFilterLabel };
+    HWND controls[] = { st->hAddress, st->hFolderList, st->hFileList, st->hPreview, st->hPreviewMeta,
+                        st->hFileName, st->hFileNameLabel, st->hFilterLabel, st->hFilterCombo };
     for (HWND c : controls) SendMessageW(c, WM_SETFONT, (WPARAM)st->hFont, TRUE);
     SendMessageW(st->hOpen, WM_SETFONT, (WPARAM)st->hBold, TRUE);
     SendMessageW(st->hCancel, WM_SETFONT, (WPARAM)st->hFont, TRUE);
@@ -424,6 +580,9 @@ void CreateControls(PickerState* st) {
 
     for (HWND button : { st->hUp, st->hNew, st->hRefresh, st->hOpen, st->hCancel })
         if (button) SetWindowSubclass(button, PickerButtonSubclass, 1, (DWORD_PTR)st);
+
+    if (st->hPreview)
+        SetWindowSubclass(st->hPreview, PreviewSubclassProc, 3, (DWORD_PTR)st);
 
     SetWindowSubclass(st->hAddress, AddressSubclassProc, 1, (DWORD_PTR)st);
     SetWindowSubclass(st->hFileName, FileNameSubclassProc, 2, (DWORD_PTR)st);
@@ -471,6 +630,102 @@ void DrawOwnerButton(LPDRAWITEMSTRUCT dis, PickerState* st) {
     if (dis->itemState & ODS_SELECTED) OffsetRect(&tr, 1, 1);
     DrawTextW(dis->hDC, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dis->hDC, oldFont);
+}
+
+LRESULT CALLBACK PreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR ref) {
+    PickerState* st = (PickerState*)ref;
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+
+        HPEN border = CreatePen(PS_SOLID, 1, RGB(170, 170, 170));
+        HPEN oldPen = (HPEN)SelectObject(dc, border);
+        HBRUSH oldBrush = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(border);
+
+        if (st && st->previewBitmap) {
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+            UINT iw = st->previewBitmap->GetWidth();
+            UINT ih = st->previewBitmap->GetHeight();
+            int cw = rc.right - rc.left - 10;
+            int ch = rc.bottom - rc.top - 10;
+            if (iw > 0 && ih > 0 && cw > 0 && ch > 0) {
+                double fit = (double)cw / iw;
+                if ((double)ch / ih < fit) fit = (double)ch / ih;
+                double scale = fit * st->previewScale;
+                int dw = (int)(iw * scale + 0.5);
+                int dh = (int)(ih * scale + 0.5);
+                int x = rc.left + (rc.right - rc.left - dw) / 2 + st->previewPanX;
+                int y = rc.top + (rc.bottom - rc.top - dh) / 2 + st->previewPanY;
+                graphics.DrawImage(st->previewBitmap, x, y, dw, dh);
+            }
+        } else {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(120, 120, 120));
+            HFONT oldFont = (HFONT)SelectObject(dc, st ? st->hFont : GetStockObject(DEFAULT_GUI_FONT));
+            DrawTextW(dc, L"No preview", -1, &rc,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, oldFont);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        if (st && st->previewBitmap && (LOWORD(wp) & MK_CONTROL) != 0) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (delta > 0)
+                st->previewScale *= 1.15;
+            else
+                st->previewScale /= 1.15;
+            if (st->previewScale < 0.10) st->previewScale = 0.10;
+            if (st->previewScale > 20.0) st->previewScale = 20.0;
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        if (st && st->previewBitmap) {
+            st->previewDragging = true;
+            st->previewDragStart.x = (short)LOWORD(lp);
+            st->previewDragStart.y = (short)HIWORD(lp);
+            SetCapture(hwnd);
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (st && st->previewDragging) {
+            int x = (short)LOWORD(lp);
+            int y = (short)HIWORD(lp);
+            st->previewPanX += x - st->previewDragStart.x;
+            st->previewPanY += y - st->previewDragStart.y;
+            st->previewDragStart.x = x;
+            st->previewDragStart.y = y;
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (st && st->previewDragging) {
+            st->previewDragging = false;
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, PreviewSubclassProc, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK PickerButtonSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -533,54 +788,56 @@ void LayoutPicker(PickerState* st) {
     int margin = 8;
     int gap = 6;
     int btnH = 36;
-    int toolbarH = btnH + 16;
-    int bottomH = 112;
-    int x = margin;
+    int toolbarH = 2 * btnH + 26;
+    int bottomH = 136;
     int upW = 44;
     int newW = 44;
     int refreshW = 44;
-    int totalToolbarW = upW + newW + refreshW + gap * 2;
     int addrY = 8;
-    int addrH = 30;
-    if (totalToolbarW + 280 <= W) {
-        MoveWindow(st->hUp, x, 8, upW, btnH, TRUE); x += upW + gap;
-        MoveWindow(st->hNew, x, 8, newW, btnH, TRUE); x += newW + gap;
-        MoveWindow(st->hRefresh, x, 8, refreshW, btnH, TRUE); x += refreshW + gap;
-        int addrW = W - x - margin;
-        if (addrW < 180) addrW = 180;
-        MoveWindow(st->hAddress, x, addrY, addrW, addrH, TRUE);
-        toolbarH = btnH + 16;
-    } else {
-        MoveWindow(st->hUp, margin, 8, upW, btnH, TRUE);
-        MoveWindow(st->hNew, margin + upW + gap, 8, newW, btnH, TRUE);
-        MoveWindow(st->hRefresh, margin + upW + newW + gap * 2, 8, refreshW, btnH, TRUE);
-        MoveWindow(st->hAddress, margin, 8 + btnH + gap, W - 2 * margin, addrH, TRUE);
-        toolbarH = 2 * btnH + 18;
-    }
+    int addrH = 48;
+    MoveWindow(st->hUp, margin, addrY, upW, btnH, TRUE);
+    MoveWindow(st->hNew, margin + upW + gap, addrY, newW, btnH, TRUE);
+    MoveWindow(st->hRefresh, margin + upW + newW + gap * 2, addrY, refreshW, btnH, TRUE);
+    MoveWindow(st->hAddress, margin, 8 + btnH + gap, W - 2 * margin, addrH, TRUE);
 
     int midTop = toolbarH + margin;
     int bottomTop = H - bottomH - margin;
     int midH = bottomTop - midTop;
     if (midH < 80) midH = 80;
-    int leftW = W * 25 / 100;
+    int availableW = W - 3 * margin - 16;
+    int leftW = availableW * 25 / 100;
+    int previewW = availableW * 35 / 100;
+    int rightW = availableW - leftW - previewW;
     if (leftW < 180) leftW = 180;
-    if (leftW > W - 300) leftW = W - 300;
-    if (leftW < 120) leftW = 120;
+    if (rightW < 220) {
+        rightW = 220;
+        previewW = availableW - leftW - rightW;
+    }
+    if (previewW < 140) previewW = 140;
     MoveWindow(st->hFolderList, margin, midTop, leftW, midH, TRUE);
     int rightX = margin + leftW + 8;
-    int rightW = W - rightX - margin;
-    if (rightW < 100) rightW = 100;
     MoveWindow(st->hFileList, rightX, midTop, rightW, midH, TRUE);
+    int previewX = rightX + rightW + 8;
+    int previewH = midH * 50 / 100;
+    MoveWindow(st->hPreview, previewX, midTop, previewW, previewH - 2, TRUE);
+    MoveWindow(st->hPreviewMeta, previewX, midTop + previewH,
+               previewW, midH - previewH, TRUE);
 
-    int by = H - bottomH + 12;
+    int by = H - bottomH + 10;
     if (st->opt->selectFolder) {
         ShowWindow(st->hFileNameLabel, SW_HIDE);
         ShowWindow(st->hFileName, SW_HIDE);
         ShowWindow(st->hFilterLabel, SW_HIDE);
+        ShowWindow(st->hFilterCombo, SW_HIDE);
+        ShowWindow(st->hPreview, SW_HIDE);
+        ShowWindow(st->hPreviewMeta, SW_HIDE);
     } else {
         ShowWindow(st->hFileNameLabel, SW_SHOW);
         ShowWindow(st->hFileName, SW_SHOW);
         ShowWindow(st->hFilterLabel, SW_SHOW);
+        ShowWindow(st->hFilterCombo, SW_SHOW);
+        ShowWindow(st->hPreview, SW_SHOW);
+        ShowWindow(st->hPreviewMeta, SW_SHOW);
         HDC dc = GetDC(st->hwnd);
         HFONT old = (HFONT)SelectObject(dc, st->hFont);
         SIZE nameLabelSz = {};
@@ -592,17 +849,29 @@ void LayoutPicker(PickerState* st) {
         int nameLabelW = nameLabelSz.cx + 12;
         int nameEditW = W - 2 * margin - nameLabelW - 12;
         if (nameEditW < 220) nameEditW = 220;
-        MoveWindow(st->hFileNameLabel, margin, by, nameLabelW, 34, TRUE);
+        MoveWindow(st->hFileNameLabel, margin, by, nameLabelW, 48, TRUE);
         MoveWindow(st->hFileName, margin + nameLabelW + gap, by,
-                   nameEditW, 34, TRUE);
+                   nameEditW, 48, TRUE);
+        int filterLabelW = nameLabelSz.cx + 24;
+        HDC filterDc = GetDC(st->hwnd);
+        HFONT filterOld = (HFONT)SelectObject(filterDc, st->hFont);
+        SIZE filterLabelSz = {};
+        GetTextExtentPoint32W(filterDc, st->lab.filterLabel.c_str(),
+                              (int)st->lab.filterLabel.size(), &filterLabelSz);
+        SelectObject(filterDc, filterOld);
+        ReleaseDC(st->hwnd, filterDc);
+        filterLabelW = filterLabelSz.cx + 12;
         MoveWindow(st->hFilterLabel,
-                   margin, by + 40, W - 2 * margin, 34, TRUE);
+                   margin, by + 54, filterLabelW, 48, TRUE);
+        MoveWindow(st->hFilterCombo,
+                   margin + filterLabelW + gap, by + 54,
+                   W - 2 * margin - filterLabelW - gap, 48, TRUE);
     }
 
     int openW = MeasureOwnerButton(st, st->opt->selectFolder
         ? st->lab.selectFolder : st->lab.open);
     int cancelW = MeasureOwnerButton(st, st->lab.cancel);
-    int actionY = bottomH > 86 ? H - 42 : by - 2;
+    int actionY = bottomH > 86 ? H - 48 : by - 2;
     int cancelX = W - margin - cancelW;
     int openX = cancelX - gap - openW;
     MoveWindow(st->hOpen, openX, actionY, openW, btnH, TRUE);
@@ -622,6 +891,7 @@ void LayoutPicker(PickerState* st) {
 
 void Finish(PickerState* st, bool accepted) {
     if (!st || st->done) return;
+    HideTooltip();
     st->done = true;
     st->accepted = accepted;
     if (st->hwnd) DestroyWindow(st->hwnd);
@@ -632,12 +902,17 @@ void Accept(PickerState* st) {
         Finish(st, true);
         return;
     }
-    std::wstring name = GetText(st->hFileName);
-    if (name.empty()) {
-        int sel = ListView_GetNextItem(st->hFileList, -1, LVNI_SELECTED);
-        if (sel >= 0) name = ListViewText(st->hFileList, sel, 0);
-    }
+    std::wstring name;
+    int sel = ListView_GetNextItem(st->hFileList, -1, LVNI_SELECTED);
+    if (sel >= 0)
+        name = ListViewText(st->hFileList, sel, 0);
+    if (name.empty())
+        name = GetText(st->hFileName);
     if (name.empty()) return;
+    std::wstring path = JoinPath(st->currentDir, name);
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return;
     SetWindowTextW(st->hFileName, name.c_str());
     Finish(st, true);
 }
@@ -702,14 +977,110 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor((HDC)wp, kText);
         return (LRESULT)GetStockObject(WHITE_BRUSH);
     case WM_DRAWITEM:
-        if (st && ((LPDRAWITEMSTRUCT)lp)->CtlType == ODT_BUTTON) {
-            DrawOwnerButton((LPDRAWITEMSTRUCT)lp, st);
-            return TRUE;
+        if (st) {
+            LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+            if (dis->CtlType == ODT_BUTTON) {
+                DrawOwnerButton(dis, st);
+                return TRUE;
+            }
+            if (dis->CtlType == ODT_STATIC && dis->CtlID == IDC_PREVIEW) {
+                RECT rc = dis->rcItem;
+                HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+                FillRect(dis->hDC, &rc, bg);
+                DeleteObject(bg);
+                HPEN border = CreatePen(PS_SOLID, 1, RGB(170, 170, 170));
+                HPEN oldPen = (HPEN)SelectObject(dis->hDC, border);
+                HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+                Rectangle(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(dis->hDC, oldBrush);
+                SelectObject(dis->hDC, oldPen);
+                DeleteObject(border);
+
+                if (st->previewBitmap) {
+                    Gdiplus::Graphics graphics(dis->hDC);
+                    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                    UINT iw = st->previewBitmap->GetWidth();
+                    UINT ih = st->previewBitmap->GetHeight();
+                    int cw = rc.right - rc.left - 10;
+                    int ch = rc.bottom - rc.top - 10;
+                    if (iw > 0 && ih > 0 && cw > 0 && ch > 0) {
+                        double fit = (double)cw / iw;
+                        if ((double)ch / ih < fit) fit = (double)ch / ih;
+                        double scale = fit * st->previewScale;
+                        int dw = (int)(iw * scale + 0.5);
+                        int dh = (int)(ih * scale + 0.5);
+                        int x = rc.left + (rc.right - rc.left - dw) / 2 + st->previewPanX;
+                        int y = rc.top + (rc.bottom - rc.top - dh) / 2 + st->previewPanY;
+                        graphics.DrawImage(st->previewBitmap, x, y, dw, dh);
+                    }
+                } else {
+                    SetBkMode(dis->hDC, TRANSPARENT);
+                    SetTextColor(dis->hDC, RGB(120, 120, 120));
+                    HFONT oldFont = (HFONT)SelectObject(dis->hDC, st->hFont);
+                    DrawTextW(dis->hDC, L"No preview", -1, &rc,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(dis->hDC, oldFont);
+                }
+                return TRUE;
+            }
+            if (dis->CtlType == ODT_STATIC && dis->CtlID == IDC_PREVIEW_META) {
+                RECT rc = dis->rcItem;
+                HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+                FillRect(dis->hDC, &rc, bg);
+                DeleteObject(bg);
+
+                HPEN line = CreatePen(PS_SOLID, 2, RGB(0, 0, 0));
+                HPEN oldPen = (HPEN)SelectObject(dis->hDC, line);
+                MoveToEx(dis->hDC, rc.left, rc.top, nullptr);
+                LineTo(dis->hDC, rc.right, rc.top);
+                SelectObject(dis->hDC, oldPen);
+                DeleteObject(line);
+
+                HPEN border = CreatePen(PS_SOLID, 1, RGB(170, 170, 170));
+                oldPen = (HPEN)SelectObject(dis->hDC, border);
+                HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+                Rectangle(dis->hDC, rc.left, rc.top, rc.right, rc.bottom);
+                SelectObject(dis->hDC, oldBrush);
+                SelectObject(dis->hDC, oldPen);
+                DeleteObject(border);
+
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, kText);
+                HFONT oldFont = (HFONT)SelectObject(dis->hDC, st->hFont);
+                RECT textRc = rc;
+                InflateRect(&textRc, -10, -8);
+                std::wstring meta;
+                if (!st->previewName.empty()) {
+                    meta = st->previewName;
+                    if (!st->previewSize.empty())
+                        meta += L"\r\n" + st->lab.sizeColumn + L": " + st->previewSize;
+                    if (!st->previewDate.empty())
+                        meta += L"\r\n" + st->lab.dateColumn + L": " + st->previewDate;
+                } else {
+                    meta = L"No metadata";
+                }
+                DrawTextW(dis->hDC, meta.c_str(), -1, &textRc,
+                          DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+                SelectObject(dis->hDC, oldFont);
+                return TRUE;
+            }
         }
         break;
     case WM_COMMAND: {
         int id = LOWORD(wp);
         int code = HIWORD(wp);
+        if (id == IDC_FILTER && code == CBN_SELCHANGE) {
+            if (st) {
+                int sel = (int)SendMessageW(st->hFilterCombo, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < (int)st->filters.size()) {
+                    st->filterSpec = NormalizeFilterPatterns(st->filters[sel].patterns);
+                    SetWindowTextW(st->hFileName, L"");
+                    LoadDirectory(st, st->currentDir);
+                }
+            }
+            return 0;
+        }
         if (code == BN_CLICKED) {
             if (id == IDC_UP) {
                 if (st) LoadDirectory(st, ParentPath(st->currentDir));
@@ -781,6 +1152,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if ((nv->uChanged & LVIF_STATE) && (nv->uNewState & LVIS_SELECTED)) {
                 std::wstring name = ListViewText(st->hFileList, nv->iItem, 0);
                 SetWindowTextW(st->hFileName, name.c_str());
+                st->previewName = name;
+                st->previewSize = ListViewText(st->hFileList, nv->iItem, 1);
+                st->previewDate = ListViewText(st->hFileList, nv->iItem, 2);
+                LoadPreview(st, name);
             }
             return 0;
         }
@@ -809,7 +1184,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (icon) DestroyIcon(icon);
             RemovePropW(button, L"PickerShellIcon");
         }
-        PostQuitMessage(0);
+        // This modal picker owns only its own message loop; do not quit the
+        // Img-Viewer application process when the picker window closes.
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -840,6 +1216,7 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -853,6 +1230,7 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
 
     PickerState st = {};
     st.opt = opt;
+    Gdiplus::GdiplusStartup(&st.gdiplusToken, &gdiplusStartupInput, nullptr);
     ResolveLabels(&st);
     st.filterSpec = ExtractFilterSpec(opt->filter);
     st.filterText = st.lab.filterLabel;
@@ -884,10 +1262,10 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
     if (!dpi) dpi = 96;
     int W = opt->lastWidth > 0
         ? MulDiv(opt->lastWidth, dpi, 96)
-        : MulDiv(810, dpi, 96);
+        : MulDiv(1350, dpi, 96);
     int H = opt->lastHeight > 0
         ? MulDiv(opt->lastHeight, dpi, 96)
-        : MulDiv(407, dpi, 96);
+        : MulDiv(530, dpi, 96);
     RECT pr = {};
     HMONITOR monitor = owner
         ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
@@ -929,6 +1307,10 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    ClearPreview(&st);
+    if (st.gdiplusToken)
+        Gdiplus::GdiplusShutdown(st.gdiplusToken);
 
     if (owner) {
         EnableWindow(owner, TRUE);

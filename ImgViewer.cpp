@@ -870,7 +870,10 @@ static bool imageFileName(const std::wstring& path)
     return ext == L"svg" || ext == L"svgz" ||
            ext == L"png" || ext == L"jpg" || ext == L"jpeg" ||
            ext == L"bmp" || ext == L"gif" || ext == L"tiff" ||
-           ext == L"tif" || ext == L"webp";
+           ext == L"tif" || ext == L"webp" ||
+           ext == L"psd" || ext == L"tga" || ext == L"pcx" ||
+           ext == L"miff" || ext == L"ppm" || ext == L"pgm" ||
+           ext == L"pbm" || ext == L"pnm" || ext == L"dib";
 }
 
 static bool fullPathMatch(const std::wstring& a, const std::wstring& b)
@@ -1678,8 +1681,8 @@ static void saveLastFolder(const std::wstring& dir)
 
 static void loadFilePickerSize(int& width, int& height)
 {
-    width = 810;
-    height = 407;
+    width = 1350;
+    height = 530;
     std::wstring ini = printIniPath();
     if (ini.empty()) return;
     int w = GetPrivateProfileIntW(L"Folders", L"PickerWidth", 0, ini.c_str());
@@ -2349,9 +2352,30 @@ static void openDialog()
     labels.fileName = Ls(L"picker_filename", L"File name:");
     labels.folderColumn = Ls(L"picker_folders", L"Folders");
     labels.fileColumn = Ls(L"picker_name", L"Name");
+    labels.sizeColumn = Ls(L"picker_size", L"Size");
     labels.dateColumn = Ls(L"picker_modified", L"Modified");
     labels.filterLabel = Ls(L"picker_filter", L"File type:");
     labels.addressLabel = Ls(L"picker_address", L"Address:");
+
+    std::vector<NSBFilePickerFilter> filters = {
+        { Ls(L"picker_filter_all", L"All Supported Images"),
+          L"*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp;"
+          L"*.psd;*.tga;*.pcx;*.miff;*.ppm;*.pgm;*.pbm;*.pnm;*.dib" },
+        { Ls(L"picker_filter_svg", L"SVG Images"), L"*.svg;*.svgz" },
+        { Ls(L"picker_filter_png", L"PNG Images"), L"*.png" },
+        { Ls(L"picker_filter_jpeg", L"JPEG Images"), L"*.jpg;*.jpeg" },
+        { Ls(L"picker_filter_bmp", L"BMP Images"), L"*.bmp" },
+        { Ls(L"picker_filter_gif", L"GIF Images"), L"*.gif" },
+        { Ls(L"picker_filter_tiff", L"TIFF Images"), L"*.tiff;*.tif" },
+        { Ls(L"picker_filter_webp", L"WebP Images"), L"*.webp" },
+        { Ls(L"picker_filter_psd", L"PSD Images"), L"*.psd" },
+        { Ls(L"picker_filter_tga", L"TGA Images"), L"*.tga" },
+        { Ls(L"picker_filter_pcx", L"PCX Images"), L"*.pcx" },
+        { Ls(L"picker_filter_miff", L"MIFF Images"), L"*.miff" },
+        { Ls(L"picker_filter_pnm", L"PNM Family"), L"*.ppm;*.pgm;*.pbm;*.pnm" },
+        { Ls(L"picker_filter_dib", L"DIB Images"), L"*.dib" },
+        { Ls(L"picker_filter_all_files", L"All Files"), L"*.*" }
+    };
 
     NSBFilePickerOptions opts = {};
     opts.owner = g_hMain;
@@ -2366,7 +2390,9 @@ static void openDialog()
     opts.lastHeight = pickerHeight;
     opts.lastWidthOut = &pickerWidth;
     opts.lastHeightOut = &pickerHeight;
-    opts.filter = L"All Supported Images (*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp)";
+    opts.filter = L"All Supported Images (*.svg;*.svgz;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tiff;*.tif;*.webp;*.psd;*.tga;*.pcx;*.miff;*.ppm;*.pgm;*.pbm;*.pnm;*.dib)";
+    opts.filters = filters.data();
+    opts.filterCount = (DWORD)filters.size();
     opts.labels = labels;
 
     if (!NSBFilePickerOpen(&opts)) {

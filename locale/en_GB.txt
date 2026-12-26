@@ -21,6 +21,21 @@ picker_size=Size
 picker_modified=Modified
 picker_filter=File type:
 picker_address=Address:
+picker_filter_all=All Supported Images
+picker_filter_svg=SVG Images
+picker_filter_png=PNG Images
+picker_filter_jpeg=JPEG Images
+picker_filter_bmp=BMP Images
+picker_filter_gif=GIF Images
+picker_filter_tiff=TIFF Images
+picker_filter_webp=WebP Images
+picker_filter_psd=PSD Images
+picker_filter_tga=TGA Images
+picker_filter_pcx=PCX Images
+picker_filter_miff=MIFF Images
+picker_filter_pnm=PNM Family
+picker_filter_dib=DIB Images
+picker_filter_all_files=All Files
 
 # Toolbar buttons
 btn_open=Open
