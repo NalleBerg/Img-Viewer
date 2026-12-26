@@ -1682,7 +1682,7 @@ static void saveLastFolder(const std::wstring& dir)
 static void loadFilePickerSize(int& width, int& height)
 {
     width = 1350;
-    height = 530;
+    height = 590;
     std::wstring ini = printIniPath();
     if (ini.empty()) return;
     int w = GetPrivateProfileIntW(L"Folders", L"PickerWidth", 0, ini.c_str());
@@ -2356,6 +2356,9 @@ static void openDialog()
     labels.dateColumn = Ls(L"picker_modified", L"Modified");
     labels.filterLabel = Ls(L"picker_filter", L"File type:");
     labels.addressLabel = Ls(L"picker_address", L"Address:");
+    labels.previewDimensions = Ls(L"picker_preview_dimensions", L"Dimensions:");
+    labels.previewFormat = Ls(L"picker_preview_format", L"Format:");
+    labels.previewDpi = Ls(L"picker_preview_dpi", L"Resolution:");
 
     std::vector<NSBFilePickerFilter> filters = {
         { Ls(L"picker_filter_all", L"All Supported Images"),

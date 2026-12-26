@@ -51,6 +51,9 @@ struct ResolvedLabels {
     std::wstring dateColumn;
     std::wstring filterLabel;
     std::wstring addressLabel;
+    std::wstring previewDimensions;
+    std::wstring previewFormat;
+    std::wstring previewDpi;
 };
 
 struct PickerState {
@@ -76,6 +79,7 @@ struct PickerState {
     ResolvedLabels lab;
     std::wstring currentDir;
     std::wstring initialDir;
+    std::wstring acceptedPath;
     std::wstring filterSpec;
     std::wstring filterText;
     std::vector<NSBFilePickerFilter> filters;
@@ -99,6 +103,9 @@ struct PickerState {
     std::wstring previewName;
     std::wstring previewSize;
     std::wstring previewDate;
+    std::wstring previewDimensions;
+    std::wstring previewFormat;
+    std::wstring previewDpi;
 };
 
 std::wstring Pick(const std::wstring& s, const wchar_t* fallback) {
@@ -244,6 +251,9 @@ void ResolveLabels(PickerState* st) {
     st->lab.dateColumn = Pick(l.dateColumn, L"Modified");
     st->lab.filterLabel = Pick(l.filterLabel, L"File type:");
     st->lab.addressLabel = Pick(l.addressLabel, L"Address:");
+    st->lab.previewDimensions = Pick(l.previewDimensions, L"Dimensions:");
+    st->lab.previewFormat = Pick(l.previewFormat, L"Format:");
+    st->lab.previewDpi = Pick(l.previewDpi, L"Resolution:");
 }
 
 void Finish(PickerState* st, bool accepted);
@@ -376,17 +386,40 @@ void ClearPreview(PickerState* st) {
     st->previewName.clear();
     st->previewSize.clear();
     st->previewDate.clear();
+    st->previewDimensions.clear();
+    st->previewFormat.clear();
+    st->previewDpi.clear();
     if (st->hPreview) InvalidateRect(st->hPreview, nullptr, TRUE);
+    if (st->hPreviewMeta) InvalidateRect(st->hPreviewMeta, nullptr, TRUE);
 }
 
 void LoadPreview(PickerState* st, const std::wstring& name) {
     ClearPreview(st);
     if (name.empty()) return;
     std::wstring path = JoinPath(st->currentDir, name);
+    st->previewName = name;
+    WIN32_FILE_ATTRIBUTE_DATA attrs = {};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs)) {
+        ULONGLONG size = ((ULONGLONG)attrs.nFileSizeHigh << 32) | attrs.nFileSizeLow;
+        if (size < 1024)
+            st->previewSize = std::to_wstring(size) + L" B";
+        else if (size < 1024ULL * 1024ULL)
+            st->previewSize = std::to_wstring(size / 1024) + L" KB";
+        else if (size < 1024ULL * 1024ULL * 1024ULL)
+            st->previewSize = std::to_wstring(size / (1024ULL * 1024ULL)) + L" MB";
+        else
+            st->previewSize = std::to_wstring(size / (1024ULL * 1024ULL * 1024ULL)) + L" GB";
+        st->previewDate = FormatDate(attrs.ftLastWriteTime);
+    }
     std::wstring ext = path;
     size_t dot = ext.find_last_of(L'.');
     if (dot != std::wstring::npos) ext = ext.substr(dot + 1);
     for (wchar_t& c : ext) c = (wchar_t)towlower(c);
+    if (!ext.empty()) {
+        st->previewFormat = ext;
+        for (wchar_t& c : st->previewFormat) c = (wchar_t)towupper(c);
+        st->previewFormat += L" file";
+    }
 
     if (ext == L"svg" || ext == L"svgz") {
         int utfLen = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -395,6 +428,10 @@ void LoadPreview(PickerState* st, const std::wstring& name) {
             WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, &narrow[0], utfLen, nullptr, nullptr);
             NSVGimage* image = nsvgParseFromFile(narrow.c_str(), "px", 96.0f);
             if (image) {
+                st->previewFormat = L"SVG";
+                st->previewDimensions = std::to_wstring((int)(image->width + 0.5f)) +
+                                         L" x " + std::to_wstring((int)(image->height + 0.5f));
+                st->previewDpi = L"96 DPI";
                 NSVGrasterizer* rasterizer = nsvgCreateRasterizer();
                 if (rasterizer) {
                     int iw = (int)(image->width + 0.5f);
@@ -437,9 +474,33 @@ void LoadPreview(PickerState* st, const std::wstring& name) {
         if (st->previewBitmap && st->previewBitmap->GetLastStatus() != Gdiplus::Ok) {
             delete st->previewBitmap;
             st->previewBitmap = nullptr;
+        } else if (st->previewBitmap) {
+            st->previewDimensions = std::to_wstring(st->previewBitmap->GetWidth()) +
+                                    L" x " + std::to_wstring(st->previewBitmap->GetHeight());
+            std::wstring format;
+            if (ext == L"png") format = L"PNG";
+            else if (ext == L"jpg" || ext == L"jpeg") format = L"JPEG";
+            else if (ext == L"gif") format = L"GIF";
+            else if (ext == L"bmp" || ext == L"dib") format = L"BMP";
+            else if (ext == L"tif" || ext == L"tiff") format = L"TIFF";
+            else if (ext == L"webp") format = L"WebP";
+            else if (ext == L"psd") format = L"PSD";
+            else if (ext == L"tga") format = L"TGA";
+            else if (ext == L"pcx") format = L"PCX";
+            else if (ext == L"miff") format = L"MIFF";
+            else if (ext == L"ppm" || ext == L"pgm" || ext == L"pbm" || ext == L"pnm")
+                format = L"PNM";
+            else format = ext.empty() ? L"Image" : ext;
+            st->previewFormat = format;
+            wchar_t dpi[64];
+            swprintf(dpi, 64, L"%.0f x %.0f DPI",
+                     st->previewBitmap->GetHorizontalResolution(),
+                     st->previewBitmap->GetVerticalResolution());
+            st->previewDpi = dpi;
         }
     }
     if (st->hPreview) InvalidateRect(st->hPreview, nullptr, TRUE);
+    if (st->hPreviewMeta) InvalidateRect(st->hPreviewMeta, nullptr, TRUE);
 }
 
 
@@ -628,6 +689,7 @@ void DrawOwnerButton(LPDRAWITEMSTRUCT dis, PickerState* st) {
     HFONT oldFont = (HFONT)SelectObject(dis->hDC, st ? st->hFont : GetStockObject(DEFAULT_GUI_FONT));
     RECT tr = rc;
     if (dis->itemState & ODS_SELECTED) OffsetRect(&tr, 1, 1);
+    tr.bottom -= 2;
     DrawTextW(dis->hDC, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dis->hDC, oldFont);
 }
@@ -789,7 +851,7 @@ void LayoutPicker(PickerState* st) {
     int gap = 6;
     int btnH = 36;
     int toolbarH = 2 * btnH + 26;
-    int bottomH = 136;
+    int bottomH = 190;
     int upW = 44;
     int newW = 44;
     int refreshW = 44;
@@ -823,7 +885,7 @@ void LayoutPicker(PickerState* st) {
     MoveWindow(st->hPreviewMeta, previewX, midTop + previewH,
                previewW, midH - previewH, TRUE);
 
-    int by = H - bottomH + 10;
+    int by = H - bottomH + 12;
     if (st->opt->selectFolder) {
         ShowWindow(st->hFileNameLabel, SW_HIDE);
         ShowWindow(st->hFileName, SW_HIDE);
@@ -871,9 +933,14 @@ void LayoutPicker(PickerState* st) {
     int openW = MeasureOwnerButton(st, st->opt->selectFolder
         ? st->lab.selectFolder : st->lab.open);
     int cancelW = MeasureOwnerButton(st, st->lab.cancel);
-    int actionY = bottomH > 86 ? H - 48 : by - 2;
-    int cancelX = W - margin - cancelW;
-    int openX = cancelX - gap - openW;
+    int comboTop = by + 54;
+    int comboBottom = comboTop + 48;
+    int bottomMargin = 18;
+    int actionY = comboBottom + ((H - bottomMargin - comboBottom - btnH) / 2);
+    int totalActionW = openW + gap + cancelW;
+    int actionCenterX = (W - totalActionW) / 2;
+    int cancelX = actionCenterX + openW + gap;
+    int openX = actionCenterX;
     MoveWindow(st->hOpen, openX, actionY, openW, btnH, TRUE);
     MoveWindow(st->hCancel, cancelX, actionY, cancelW, btnH, TRUE);
 
@@ -909,11 +976,17 @@ void Accept(PickerState* st) {
     if (name.empty())
         name = GetText(st->hFileName);
     if (name.empty()) return;
-    std::wstring path = JoinPath(st->currentDir, name);
+    std::wstring path;
+    if (name.find(L'\\') != std::wstring::npos ||
+        name.find(L'/') != std::wstring::npos)
+        path = FullPath(name);
+    else
+        path = JoinPath(st->currentDir, name);
     DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
         return;
     SetWindowTextW(st->hFileName, name.c_str());
+    st->acceptedPath = FullPath(path);
     Finish(st, true);
 }
 
@@ -1057,6 +1130,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         meta += L"\r\n" + st->lab.sizeColumn + L": " + st->previewSize;
                     if (!st->previewDate.empty())
                         meta += L"\r\n" + st->lab.dateColumn + L": " + st->previewDate;
+                    if (!st->previewDimensions.empty())
+                        meta += L"\r\n" + st->lab.previewDimensions + L" " + st->previewDimensions;
+                    if (!st->previewFormat.empty())
+                        meta += L"\r\n" + st->lab.previewFormat + L" " + st->previewFormat;
+                    if (!st->previewDpi.empty())
+                        meta += L"\r\n" + st->lab.previewDpi + L" " + st->previewDpi;
                 } else {
                     meta = L"No metadata";
                 }
@@ -1159,6 +1238,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (nh->hwndFrom == st->hFileList && nh->code == NM_CLICK) {
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)lp;
+            if (ia && ia->iItem >= 0) {
+                std::wstring name = ListViewText(st->hFileList, ia->iItem, 0);
+                SetWindowTextW(st->hFileName, name.c_str());
+                st->previewName = name;
+                st->previewSize = ListViewText(st->hFileList, ia->iItem, 1);
+                st->previewDate = ListViewText(st->hFileList, ia->iItem, 2);
+                LoadPreview(st, name);
+            }
+            return 0;
+        }
         break;
     }
     case WM_APP + 10: {
@@ -1209,6 +1300,9 @@ void NSBFilePickerFillEnglishLabels(NSBFilePickerLabels* labels) {
     labels->dateColumn = L"Modified";
     labels->filterLabel = L"File type:";
     labels->addressLabel = L"Address:";
+    labels->previewDimensions = L"Dimensions:";
+    labels->previewFormat = L"Format:";
+    labels->previewDpi = L"Resolution:";
 }
 
 BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
@@ -1265,7 +1359,7 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
         : MulDiv(1350, dpi, 96);
     int H = opt->lastHeight > 0
         ? MulDiv(opt->lastHeight, dpi, 96)
-        : MulDiv(530, dpi, 96);
+        : MulDiv(590, dpi, 96);
     RECT pr = {};
     HMONITOR monitor = owner
         ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
@@ -1323,8 +1417,7 @@ BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
         if (opt->selectFolder) {
             result = st.currentDir;
         } else {
-            std::wstring name = GetText(st.hFileName);
-            if (!name.empty()) result = JoinPath(st.currentDir, name);
+            result = st.acceptedPath;
         }
         if (!result.empty() && opt->selectedPath && opt->selectedPathCch > 0) {
             wcsncpy(opt->selectedPath, result.c_str(), opt->selectedPathCch - 1);
