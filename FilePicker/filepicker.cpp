@@ -22,6 +22,7 @@ const int IDC_ADDRESS = 2001;
 const int IDC_UP = 2002;
 const int IDC_NEW = 2003;
 const int IDC_REFRESH = 2004;
+const int IDC_HOME = 2015;
 const int IDC_FOLDER_LIST = 2005;
 const int IDC_FILE_LIST = 2006;
 const int IDC_FILE_NAME_LABEL = 2007;
@@ -43,6 +44,7 @@ struct ResolvedLabels {
     std::wstring selectFolder;
     std::wstring up;
     std::wstring newFolder;
+    std::wstring home;
     std::wstring refresh;
     std::wstring fileName;
     std::wstring folderColumn;
@@ -54,6 +56,15 @@ struct ResolvedLabels {
     std::wstring previewDimensions;
     std::wstring previewFormat;
     std::wstring previewDpi;
+    std::wstring saveAsTitle;
+    std::wstring overwriteExisting;
+    std::wstring changeSuffix;
+    std::wstring overwriteTitle;
+    std::wstring overwriteText;
+    std::wstring yes;
+    std::wstring no;
+    std::wstring suffixTitle;
+    std::wstring suffixText;
 };
 
 struct PickerState {
@@ -70,6 +81,7 @@ struct PickerState {
     HWND hPreviewMeta;
     HWND hUp;
     HWND hNew;
+    HWND hHome;
     HWND hRefresh;
     HWND hOpen;
     HWND hCancel;
@@ -100,6 +112,7 @@ struct PickerState {
     int previewPanY = 0;
     bool previewDragging = false;
     POINT previewDragStart = {};
+    bool suffixPromptPending = false;
     std::wstring previewName;
     std::wstring previewSize;
     std::wstring previewDate;
@@ -191,6 +204,57 @@ std::wstring NormalizeFilterPatterns(const std::wstring& patterns) {
     return result;
 }
 
+bool WildcardsContainExtension(const std::wstring& patterns, const std::wstring& ext) {
+    if (patterns.empty() || ext.empty()) return false;
+    size_t start = 0;
+    while (start <= patterns.size()) {
+        size_t end = patterns.find(L';', start);
+        if (end == std::wstring::npos) end = patterns.size();
+        std::wstring pattern = patterns.substr(start, end - start);
+        while (!pattern.empty() && iswspace(pattern.front())) pattern.erase(pattern.begin());
+        while (!pattern.empty() && iswspace(pattern.back())) pattern.pop_back();
+        if (pattern.size() > 1 && pattern.front() == L'*') {
+            std::wstring suffix = pattern.substr(1);
+            std::wstring lowerSuffix = suffix;
+            std::wstring lowerExt = ext;
+            for (wchar_t& c : lowerSuffix) c = (wchar_t)towlower(c);
+            for (wchar_t& c : lowerExt) c = (wchar_t)towlower(c);
+            if (lowerSuffix == lowerExt) return true;
+        }
+        if (end == patterns.size()) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+std::wstring FirstExtension(const std::wstring& patterns) {
+    size_t start = 0;
+    while (start < patterns.size()) {
+        size_t end = patterns.find(L';', start);
+        if (end == std::wstring::npos) end = patterns.size();
+        std::wstring pattern = patterns.substr(start, end - start);
+        size_t star = pattern.find(L'*');
+        if (star != std::wstring::npos) {
+            std::wstring ext = pattern.substr(star + 1);
+            while (!ext.empty() && iswspace(ext.front())) ext.erase(ext.begin());
+            if (!ext.empty()) return ext;
+        }
+        start = end + 1;
+    }
+    return L".";
+}
+
+void ApplySuffix(std::wstring& name, const std::wstring& patterns) {
+    std::wstring ext = FirstExtension(patterns);
+    if (ext.empty() || ext == L".") return;
+    size_t dot = name.find_last_of(L'.');
+    size_t slash = name.find_last_of(L"\\/");
+    if (dot != std::wstring::npos &&
+        (slash == std::wstring::npos || dot > slash))
+        name.erase(dot);
+    name += ext;
+}
+
 bool FileMatches(const std::wstring& name, const std::wstring& specs) {
     if (specs.empty()) return true;
     size_t start = 0;
@@ -236,12 +300,18 @@ std::wstring ListViewText(HWND lv, int item, int sub) {
 void ResolveLabels(PickerState* st) {
     NSBFilePickerLabels& l = st->opt->labels;
     bool folder = st->opt->selectFolder != FALSE;
+    st->lab.saveAsTitle = Pick(l.saveAsTitle, L"Save As");
     st->lab.title = Pick(l.title, folder ? L"Select Folder" : L"Open");
+    if (st->opt->saveAs)
+        st->lab.title = st->lab.saveAsTitle.empty()
+            ? L"Save As"
+            : st->lab.saveAsTitle;
     st->lab.open = Pick(l.open, L"Open");
     st->lab.cancel = Pick(l.cancel, L"Cancel");
     st->lab.selectFolder = Pick(l.selectFolder, L"Select Folder");
     st->lab.up = Pick(l.up, L"Up");
     st->lab.newFolder = Pick(l.newFolder, L"New Folder");
+    st->lab.home = Pick(l.home, L"Home");
     st->lab.refresh = Pick(l.refresh, L"Refresh");
     st->lab.fileName = Pick(l.fileName, L"File name:");
     st->lab.folderColumn = Pick(l.folderColumn, L"Folders");
@@ -254,6 +324,16 @@ void ResolveLabels(PickerState* st) {
     st->lab.previewDimensions = Pick(l.previewDimensions, L"Dimensions:");
     st->lab.previewFormat = Pick(l.previewFormat, L"Format:");
     st->lab.previewDpi = Pick(l.previewDpi, L"Resolution:");
+    st->lab.overwriteExisting = Pick(l.overwriteExisting, L"Prompt before overwriting");
+    st->lab.changeSuffix = Pick(l.changeSuffix, L"Change suffix to match selected type");
+    st->lab.overwriteTitle = Pick(l.overwriteTitle, L"Overwrite file?");
+    st->lab.overwriteText = Pick(l.overwriteText, L"The file already exists. Overwrite it?");
+    st->lab.yes = Pick(l.yes, L"Yes");
+    st->lab.no = Pick(l.no, L"No");
+    st->lab.suffixTitle = Pick(l.suffixTitle, L"Change file suffix?");
+    st->lab.suffixText = Pick(l.suffixText, L"The suffix will be changed to match the selected file type.");
+    st->lab.overwriteTitle = Pick(l.overwriteTitle, L"Overwrite file?");
+    st->lab.overwriteText = Pick(l.overwriteText, L"The file already exists. Overwrite it?");
 }
 
 void Finish(PickerState* st, bool accepted);
@@ -352,7 +432,8 @@ bool LoadDirectory(PickerState* st, const std::wstring& raw) {
         int firstFile = 0;
         ListView_SetItemState(st->hFileList, firstFile, LVIS_SELECTED | LVIS_FOCUSED,
                               LVIS_SELECTED | LVIS_FOCUSED);
-        SetWindowTextW(st->hFileName, files[0].name.c_str());
+        if (!st->opt->saveAs)
+            SetWindowTextW(st->hFileName, files[0].name.c_str());
         st->previewName = files[0].name;
         st->previewSize = files[0].size;
         st->previewDate = files[0].date;
@@ -521,6 +602,8 @@ void CreateControls(PickerState* st) {
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_UP, inst, nullptr);
     st->hNew = CreateWindowExW(0, L"BUTTON", st->lab.newFolder.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_NEW, inst, nullptr);
+    st->hHome = CreateWindowExW(0, L"BUTTON", st->lab.home.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_HOME, inst, nullptr);
     st->hRefresh = CreateWindowExW(0, L"BUTTON", st->lab.refresh.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_REFRESH, inst, nullptr);
     st->hAddress = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
@@ -582,6 +665,12 @@ void CreateControls(PickerState* st) {
         WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILE_NAME_LABEL, inst, nullptr);
     st->hFileName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_FILE_NAME, inst, nullptr);
+    if (st->opt->saveAs) {
+        if (st->opt->initialFileName && *st->opt->initialFileName)
+            SetWindowTextW(st->hFileName, st->opt->initialFileName);
+        else
+            SetWindowTextW(st->hFileName, L"untitled");
+    }
     SendMessageW(st->hFileName, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(6, 6));
     st->hFilterLabel = CreateWindowExW(0, L"STATIC", st->lab.filterLabel.c_str(),
@@ -604,10 +693,27 @@ void CreateControls(PickerState* st) {
     for (const NSBFilePickerFilter& filter : st->filters)
         SendMessageW(st->hFilterCombo, CB_ADDSTRING, 0,
                      (LPARAM)filter.label.c_str());
-    SendMessageW(st->hFilterCombo, CB_SETCURSEL, 0, 0);
-    st->filterSpec = NormalizeFilterPatterns(st->filters[0].patterns);
+    int initialFilter = 0;
+    if (st->opt->saveAs && st->opt->initialFileName) {
+        std::wstring initialName = st->opt->initialFileName;
+        size_t dot = initialName.find_last_of(L'.');
+        std::wstring ext = dot == std::wstring::npos
+            ? std::wstring()
+            : initialName.substr(dot);
+        for (wchar_t& c : ext) c = (wchar_t)towlower(c);
+        for (int i = 0; i < (int)st->filters.size(); ++i) {
+            if (WildcardsContainExtension(st->filters[i].patterns, ext)) {
+                initialFilter = i;
+                break;
+            }
+        }
+    }
+    SendMessageW(st->hFilterCombo, CB_SETCURSEL, initialFilter, 0);
+    st->filterSpec = NormalizeFilterPatterns(st->filters[initialFilter].patterns);
 
-    const wchar_t* openText = st->opt->selectFolder ? st->lab.selectFolder.c_str() : st->lab.open.c_str();
+    const wchar_t* openText = st->opt->selectFolder
+        ? st->lab.selectFolder.c_str()
+        : st->opt->saveAs ? st->lab.saveAsTitle.c_str() : st->lab.open.c_str();
     st->hOpen = CreateWindowExW(0, L"BUTTON", openText, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0, st->hwnd, (HMENU)(INT_PTR)IDC_OPEN, inst, nullptr);
     st->hCancel = CreateWindowExW(0, L"BUTTON", st->lab.cancel.c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -628,6 +734,11 @@ void CreateControls(PickerState* st) {
     };
     addIconButtonTip(st->hUp, 146, st->lab.up);
     addIconButtonTip(st->hNew, 296, st->lab.newFolder);
+    if (st->hHome) {
+        SetWindowTextW(st->hHome, L"\U0001F3E0");
+        std::wstring* tipText = new std::wstring(st->lab.home);
+        SetPropW(st->hHome, L"PickerCustomTipText", (HANDLE)tipText);
+    }
     addIconButtonTip(st->hRefresh, 238, st->lab.refresh);
 
     HWND controls[] = { st->hAddress, st->hFolderList, st->hFileList, st->hPreview, st->hPreviewMeta,
@@ -637,9 +748,10 @@ void CreateControls(PickerState* st) {
     SendMessageW(st->hCancel, WM_SETFONT, (WPARAM)st->hFont, TRUE);
     SendMessageW(st->hUp, WM_SETFONT, (WPARAM)st->hFont, TRUE);
     SendMessageW(st->hNew, WM_SETFONT, (WPARAM)st->hFont, TRUE);
+    SendMessageW(st->hHome, WM_SETFONT, (WPARAM)st->hFont, TRUE);
     SendMessageW(st->hRefresh, WM_SETFONT, (WPARAM)st->hFont, TRUE);
 
-    for (HWND button : { st->hUp, st->hNew, st->hRefresh, st->hOpen, st->hCancel })
+    for (HWND button : { st->hUp, st->hNew, st->hHome, st->hRefresh, st->hOpen, st->hCancel })
         if (button) SetWindowSubclass(button, PickerButtonSubclass, 1, (DWORD_PTR)st);
 
     if (st->hPreview)
@@ -676,6 +788,17 @@ void DrawOwnerButton(LPDRAWITEMSTRUCT dis, PickerState* st) {
     SetBkMode(dis->hDC, TRANSPARENT);
     SetTextColor(dis->hDC, kText);
 
+    if (dis->CtlID == IDC_HOME) {
+        HFONT glyphFont = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
+        HFONT oldFont = (HFONT)SelectObject(dis->hDC, glyphFont);
+        DrawTextW(dis->hDC, text, -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dis->hDC, oldFont);
+        DeleteObject(glyphFont);
+        return;
+    }
     if (dis->CtlID == IDC_UP || dis->CtlID == IDC_NEW || dis->CtlID == IDC_REFRESH) {
         HICON icon = (HICON)GetPropW(dis->hwndItem, L"PickerShellIcon");
         if (icon) {
@@ -854,12 +977,14 @@ void LayoutPicker(PickerState* st) {
     int bottomH = 190;
     int upW = 44;
     int newW = 44;
+    int homeW = 44;
     int refreshW = 44;
     int addrY = 8;
     int addrH = 48;
     MoveWindow(st->hUp, margin, addrY, upW, btnH, TRUE);
     MoveWindow(st->hNew, margin + upW + gap, addrY, newW, btnH, TRUE);
-    MoveWindow(st->hRefresh, margin + upW + newW + gap * 2, addrY, refreshW, btnH, TRUE);
+    MoveWindow(st->hHome, margin + upW + newW + gap * 2, addrY, homeW, btnH, TRUE);
+    MoveWindow(st->hRefresh, margin + upW + newW + homeW + gap * 3, addrY, refreshW, btnH, TRUE);
     MoveWindow(st->hAddress, margin, 8 + btnH + gap, W - 2 * margin, addrH, TRUE);
 
     int midTop = toolbarH + margin;
@@ -942,11 +1067,14 @@ void LayoutPicker(PickerState* st) {
     }
 
     int openW = MeasureOwnerButton(st, st->opt->selectFolder
-        ? st->lab.selectFolder : st->lab.open);
+        ? st->lab.selectFolder
+        : st->opt->saveAs ? st->lab.saveAsTitle : st->lab.open);
     int cancelW = MeasureOwnerButton(st, st->lab.cancel);
     int actionY;
     if (st->opt->selectFolder) {
         actionY = H - bottomH + (bottomH - btnH) / 2;
+    } else if (st->opt->saveAs) {
+        actionY = H - 48;
     } else {
         int comboTop = by + 54;
         int comboBottom = comboTop + 48;
@@ -972,6 +1100,138 @@ void LayoutPicker(PickerState* st) {
     }
 }
 
+struct ConfirmState {
+    std::wstring title;
+    std::wstring text;
+    std::wstring yes;
+    std::wstring no;
+    bool answer;
+};
+
+LRESULT CALLBACK ConfirmWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ConfirmState* confirm = (ConfirmState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        confirm = (ConfirmState*)((CREATESTRUCTW*)lp)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)confirm);
+        CreateWindowExW(0, L"BUTTON", confirm->yes.c_str(),
+                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 96, 36, hwnd, (HMENU)1, GetModuleHandleW(nullptr), nullptr);
+        CreateWindowExW(0, L"BUTTON", confirm->no.c_str(),
+                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        0, 0, 96, 36, hwnd, (HMENU)2, GetModuleHandleW(nullptr), nullptr);
+        return 0;
+    }
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HWND yes = GetDlgItem(hwnd, 1);
+        HWND no = GetDlgItem(hwnd, 2);
+        int gap = 12;
+        int bw = 96;
+        int total = bw * 2 + gap;
+        int x = (rc.right - rc.left - total) / 2;
+        MoveWindow(yes, x, rc.bottom - 48, bw, 36, TRUE);
+        MoveWindow(no, x + bw + gap, rc.bottom - 48, bw, 36, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        if (confirm) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, kText);
+            RECT tr = { 18, 18, rc.right - 18, rc.bottom - 58 };
+            DrawTextW(dc, confirm->text.c_str(), -1, &tr,
+                      DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        COLORREF base = dis->CtlID == 1
+            ? RGB(175, 215, 175)
+            : RGB(235, 175, 175);
+        HBRUSH brush = CreateSolidBrush(base);
+        FillRect(dis->hDC, &dis->rcItem, brush);
+        DeleteObject(brush);
+        HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(120, 124, 130));
+        HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
+        Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top,
+                  dis->rcItem.right, dis->rcItem.bottom);
+        SelectObject(dis->hDC, oldPen);
+        SelectObject(dis->hDC, oldBrush);
+        DeleteObject(pen);
+        wchar_t text[128];
+        GetWindowTextW(dis->hwndItem, text, 128);
+        SetBkMode(dis->hDC, TRANSPARENT);
+        SetTextColor(dis->hDC, kText);
+        DrawTextW(dis->hDC, text, -1, &dis->rcItem,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (confirm && (LOWORD(wp) == 1 || LOWORD(wp) == 2)) {
+            confirm->answer = LOWORD(wp) == 1;
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (confirm) confirm->answer = false;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool ShowConfirm(PickerState* st, const std::wstring& title, const std::wstring& text) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ConfirmWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"NSBFilePickerConfirm";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    ConfirmState confirm{ title, text, st->lab.yes, st->lab.no, false };
+    HDC dc = GetDC(nullptr);
+    UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(nullptr, dc);
+    if (!dpi) dpi = 96;
+    int w = MulDiv(420, dpi, 96);
+    int h = MulDiv(180, dpi, 96);
+    RECT pr;
+    GetWindowRect(st->hwnd, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"NSBFilePickerConfirm",
+                               title.c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                               x, y, w, h, st->hwnd, nullptr, GetModuleHandleW(nullptr), &confirm);
+    if (!dlg) return false;
+    EnableWindow(st->hwnd, FALSE);
+    MSG msg;
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(st->hwnd, TRUE);
+    SetForegroundWindow(st->hwnd);
+    return confirm.answer;
+}
+
 void Finish(PickerState* st, bool accepted) {
     if (!st || st->done) return;
     HideTooltip();
@@ -983,6 +1243,33 @@ void Finish(PickerState* st, bool accepted) {
 void Accept(PickerState* st) {
     if (st->opt->selectFolder) {
         if (!DirectoryExists(st->currentDir)) return;
+        Finish(st, true);
+        return;
+    }
+    if (st->opt->saveAs) {
+        std::wstring name = GetText(st->hFileName);
+        if (name.empty()) return;
+        if (!st->filters.empty()) {
+            int sel = (int)SendMessageW(st->hFilterCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (int)st->filters.size())
+                ApplySuffix(name, st->filters[sel].patterns);
+        }
+        if (st->suffixPromptPending &&
+            !ShowConfirm(st, st->lab.suffixTitle, st->lab.suffixText))
+            return;
+        st->suffixPromptPending = false;
+        std::wstring path = name.find(L'\\') != std::wstring::npos ||
+                            name.find(L'/') != std::wstring::npos
+            ? FullPath(name)
+            : JoinPath(st->currentDir, name);
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!ShowConfirm(st, st->lab.overwriteTitle, st->lab.overwriteText))
+                return;
+        }
+        SetWindowTextW(st->hFileName, name.c_str());
+        st->acceptedPath = FullPath(path);
         Finish(st, true);
         return;
     }
@@ -1171,7 +1458,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int sel = (int)SendMessageW(st->hFilterCombo, CB_GETCURSEL, 0, 0);
                 if (sel >= 0 && sel < (int)st->filters.size()) {
                     st->filterSpec = NormalizeFilterPatterns(st->filters[sel].patterns);
-                    SetWindowTextW(st->hFileName, L"");
+                    if (st->opt->saveAs) {
+                        std::wstring name = GetText(st->hFileName);
+                        if (!name.empty()) {
+                            std::wstring oldName = name;
+                            ApplySuffix(name, st->filters[sel].patterns);
+                            if (name != oldName)
+                                st->suffixPromptPending = true;
+                            SetWindowTextW(st->hFileName, name.c_str());
+                        }
+                    }
                     LoadDirectory(st, st->currentDir);
                 }
             }
@@ -1184,6 +1480,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == IDC_NEW) {
                 if (st) CreateNewFolder(st);
+                return 0;
+            }
+            if (id == IDC_HOME) {
+                if (st) {
+                    wchar_t profile[MAX_PATH]{};
+                    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr,
+                                                   SHGFP_TYPE_CURRENT, profile)))
+                        LoadDirectory(st, profile);
+                }
                 return 0;
             }
             if (id == IDC_REFRESH) {
@@ -1286,6 +1591,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         for (HWND button : { st ? st->hUp : nullptr,
                              st ? st->hNew : nullptr,
+                             st ? st->hHome : nullptr,
                              st ? st->hRefresh : nullptr }) {
             if (!button) continue;
             HICON icon = (HICON)GetPropW(button, L"PickerShellIcon");
@@ -1309,6 +1615,7 @@ void NSBFilePickerFillEnglishLabels(NSBFilePickerLabels* labels) {
     labels->selectFolder = L"Select Folder";
     labels->up = L"Up";
     labels->newFolder = L"New Folder";
+    labels->home = L"Home";
     labels->refresh = L"Refresh";
     labels->fileName = L"File name:";
     labels->folderColumn = L"Folders";
@@ -1320,6 +1627,15 @@ void NSBFilePickerFillEnglishLabels(NSBFilePickerLabels* labels) {
     labels->previewDimensions = L"Dimensions:";
     labels->previewFormat = L"Format:";
     labels->previewDpi = L"Resolution:";
+    labels->saveAsTitle = L"Save As";
+    labels->overwriteExisting = L"Prompt before overwriting";
+    labels->changeSuffix = L"Change suffix to match selected type";
+    labels->overwriteTitle = L"Overwrite file?";
+    labels->overwriteText = L"The file already exists. Overwrite it?";
+    labels->yes = L"Yes";
+    labels->no = L"No";
+    labels->suffixTitle = L"Change file suffix?";
+    labels->suffixText = L"The suffix will be changed to match the selected file type.";
 }
 
 BOOL NSBFilePickerOpen(NSBFilePickerOptions* opt) {
